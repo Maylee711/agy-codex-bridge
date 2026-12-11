@@ -1,0 +1,20 @@
+# Build & package outputs
+bin/
+dist/
+cache/
+.bridge/
+bridge-backups/
+*.exe
+*.old.exe
+*.pdb
+*.tmp
+*.zip
+
+# Local rendered configs
+packages/antigravity-plugin/mcp_config.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/

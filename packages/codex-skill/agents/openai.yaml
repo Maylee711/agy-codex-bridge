@@ -1,0 +1,10 @@
+interface:
+  display_name: "Antigravity 通用桥接"
+  short_description: "按需调用 Gemini/Claude 直接完成任务或分析，自由选模型与思考强度"
+  icon_small: "./assets/logo.svg"
+  icon_large: "./assets/logo.svg"
+  brand_color: "#38BDF8"
+  default_prompt: "使用 $agy-bridge 调用 Antigravity 帮我完成当前任务。"
+
+policy:
+  allow_implicit_invocation: true

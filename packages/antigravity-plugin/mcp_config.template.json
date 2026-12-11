@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agy-codex-bridge": {
+      "command": "{{BRIDGE_EXE_JSON_PATH}}",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

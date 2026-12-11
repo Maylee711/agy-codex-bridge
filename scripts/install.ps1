@@ -1,0 +1,199 @@
+﻿param(
+    [ValidateSet("All", "Core", "Antigravity", "Codex")]
+    [string]$Target = "All",
+
+    [string]$InstallDir = "",
+
+    [switch]$NoBuild,
+
+    [switch]$SkipCodexConfig,
+
+    [switch]$SkipCodexAgents
+)
+
+$ErrorActionPreference = "Stop"
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = Split-Path -Parent $scriptDir
+
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $InstallDir = Join-Path $env:LOCALAPPDATA "agy-codex-bridge"
+}
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+$binDir = Join-Path $InstallDir "bin"
+$exePath = Join-Path $binDir "agy-codex-bridge.exe"
+$exeJsonPath = $exePath.Replace('\', '\\')
+
+function Read-Utf8([string]$Path) {
+    return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrEmpty($parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Render-Template([string]$Text) {
+    return $Text.Replace("{{BRIDGE_EXE_JSON_PATH}}", $exeJsonPath).Replace("{{BRIDGE_EXE_PATH}}", $exePath)
+}
+
+function Install-Core {
+    Write-Host "[1/3] 正在安装核心桥接引擎 -> $InstallDir"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+    $prebuiltExe = Join-Path $repoRoot "bin\agy-codex-bridge.exe"
+    $coreRoot = Join-Path $repoRoot "packages\bridge-core"
+    $buildScript = Join-Path $coreRoot "build.ps1"
+
+    if ($NoBuild -and (Test-Path $prebuiltExe)) {
+        Copy-Item -Force $prebuiltExe $exePath
+        $prebuiltCmd = Join-Path $repoRoot "bin\bridge.cmd"
+        if (Test-Path $prebuiltCmd) {
+            Copy-Item -Force $prebuiltCmd (Join-Path $binDir "bridge.cmd")
+        } else {
+            Set-Content -Path (Join-Path $binDir "bridge.cmd") -Encoding ASCII -Value "@echo off`r`n`"%~dp0agy-codex-bridge.exe`" %*`r`n"
+        }
+        Write-Host "      已复制预编译二进制 -> $exePath"
+    }
+    elseif (Test-Path $buildScript) {
+        & $buildScript -OutDir $binDir
+    }
+    elseif (Test-Path $prebuiltExe) {
+        Copy-Item -Force $prebuiltExe $exePath
+        Set-Content -Path (Join-Path $binDir "bridge.cmd") -Encoding ASCII -Value "@echo off`r`n`"%~dp0agy-codex-bridge.exe`" %*`r`n"
+        Write-Host "      已复制预编译二进制 -> $exePath"
+    }
+    else {
+        throw "未找到源码编译脚本 ($buildScript) 或预编译二进制 ($prebuiltExe)。"
+    }
+}
+
+function Install-AntigravityPlugin {
+    $srcPlugin = Join-Path $repoRoot "packages\antigravity-plugin"
+    if (-not (Test-Path $srcPlugin)) {
+        throw "未找到 Antigravity 插件包目录: $srcPlugin"
+    }
+
+    $destPlugin = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-codex-bridge"
+    Write-Host "[2/3] 正在安装 Antigravity 插件包 -> $destPlugin"
+
+    New-Item -ItemType Directory -Force -Path $destPlugin | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $srcPlugin "assets") $destPlugin
+    Copy-Item -Force (Join-Path $srcPlugin "plugin.json") (Join-Path $destPlugin "plugin.json")
+    Copy-Item -Force (Join-Path $srcPlugin "README.md") (Join-Path $destPlugin "README.md")
+
+    # 渲染 mcp_config.json
+    $mcpTpl = Read-Utf8 (Join-Path $srcPlugin "mcp_config.template.json")
+    Write-Utf8NoBom (Join-Path $destPlugin "mcp_config.json") (Render-Template $mcpTpl)
+
+    # 渲染 rules/AGENTS.md
+    $rulesTpl = Read-Utf8 (Join-Path $srcPlugin "rules\AGENTS.md")
+    Write-Utf8NoBom (Join-Path $destPlugin "rules\AGENTS.md") (Render-Template $rulesTpl)
+
+    # 渲染 skills/codex-bridge/SKILL.md
+    $skillTpl = Read-Utf8 (Join-Path $srcPlugin "skills\codex-bridge\SKILL.md")
+    Write-Utf8NoBom (Join-Path $destPlugin "skills\codex-bridge\SKILL.md") (Render-Template $skillTpl)
+
+    Write-Host "      Antigravity 插件安装完成（如已打开 Antigravity，请重启生效）。"
+}
+
+function Install-CodexSkill {
+    $srcCodex = Join-Path $repoRoot "packages\codex-skill"
+    if (-not (Test-Path $srcCodex)) {
+        throw "未找到 Codex 技能包目录: $srcCodex"
+    }
+
+    $codexHome = if (-not [string]::IsNullOrWhiteSpace($env:CODEX_HOME)) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
+    $destSkill = Join-Path $codexHome "skills\agy-bridge"
+    Write-Host "[3/3] 正在安装 Codex 技能与配置 -> $codexHome"
+
+    New-Item -ItemType Directory -Force -Path $destSkill | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $srcCodex "agents") $destSkill
+    Copy-Item -Recurse -Force (Join-Path $srcCodex "assets") $destSkill
+
+    $skillTpl = Read-Utf8 (Join-Path $srcCodex "SKILL.md")
+    Write-Utf8NoBom (Join-Path $destSkill "SKILL.md") (Render-Template $skillTpl)
+
+    # 增量合并 config.toml
+    if (-not $SkipCodexConfig) {
+        $configPath = Join-Path $codexHome "config.toml"
+        $mcpBlock = (Render-Template (Read-Utf8 (Join-Path $srcCodex "templates\config.mcp.toml"))).Trim()
+        if (Test-Path $configPath) {
+            Copy-Item -Force $configPath "$configPath.bak"
+            $existing = Read-Utf8 $configPath
+            $pattern = '(?ms)^\[mcp_servers\.agy_codex_bridge\]\r?\n.*?(?=^\[|\z)'
+            if ([regex]::IsMatch($existing, $pattern)) {
+                $updated = [regex]::Replace($existing, $pattern, ($mcpBlock + "`r`n`r`n"), 1)
+            } else {
+                $sep = if ($existing.EndsWith("`n")) { "`r`n" } else { "`r`n`r`n" }
+                $updated = $existing + $sep + $mcpBlock + "`r`n"
+            }
+            Write-Utf8NoBom $configPath $updated
+        } else {
+            Write-Utf8NoBom $configPath ($mcpBlock + "`r`n")
+        }
+        Write-Host "      已写入 MCP 配置 -> $configPath"
+    }
+
+    # 增量合并 AGENTS.md
+    if (-not $SkipCodexAgents) {
+        $agentsPath = Join-Path $codexHome "AGENTS.md"
+        $startMarker = "<!-- agy-codex-bridge:start -->"
+        $endMarker = "<!-- agy-codex-bridge:end -->"
+        $rulesBody = (Read-Utf8 (Join-Path $srcCodex "templates\AGENTS.bridge.md")).Trim()
+        $wrappedBlock = "$startMarker`r`n$rulesBody`r`n$endMarker"
+
+        if (Test-Path $agentsPath) {
+            Copy-Item -Force $agentsPath "$agentsPath.bak"
+            $existing = Read-Utf8 $agentsPath
+            $markerPattern = '(?s)<!-- agy-codex-bridge:start -->.*?<!-- agy-codex-bridge:end -->'
+            if ([regex]::IsMatch($existing, $markerPattern)) {
+                $updated = [regex]::Replace($existing, $markerPattern, $wrappedBlock, 1)
+            } elseif ($existing -match '# Codex <-> Antigravity 双向通用桥接规则') {
+                Write-Host "      检测到 $agentsPath 已存在旧版桥接规则，跳过重复追加（如需覆盖请手动清理）。"
+                $updated = $existing
+            } else {
+                $sep = if ($existing.EndsWith("`n")) { "`r`n" } else { "`r`n`r`n" }
+                $updated = $existing + $sep + $wrappedBlock + "`r`n"
+            }
+            Write-Utf8NoBom $agentsPath $updated
+        } else {
+            Write-Utf8NoBom $agentsPath ($wrappedBlock + "`r`n")
+        }
+        Write-Host "      已写入规则文件 -> $agentsPath"
+    }
+
+    Write-Host "      Codex 侧安装完成（请完全退出并重启 Codex 桌面端生效）。"
+}
+
+switch ($Target) {
+    "All" {
+        Install-Core
+        Install-AntigravityPlugin
+        Install-CodexSkill
+    }
+    "Core" {
+        Install-Core
+    }
+    "Antigravity" {
+        if (-not (Test-Path $exePath)) { Install-Core }
+        Install-AntigravityPlugin
+    }
+    "Codex" {
+        if (-not (Test-Path $exePath)) { Install-Core }
+        Install-CodexSkill
+    }
+}
+
+if (Test-Path $exePath) {
+    Write-Host ""
+    Write-Host "[Verify] 正在执行 doctor 自检..."
+    & $exePath doctor
+}
+
+Write-Host ""
+Write-Host "[Done] 安装完成！可执行文件路径: $exePath"

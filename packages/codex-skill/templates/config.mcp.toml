@@ -1,0 +1,6 @@
+[mcp_servers.agy_codex_bridge]
+command = '{{BRIDGE_EXE_PATH}}'
+args = ["mcp"]
+startup_timeout_sec = 30
+tool_timeout_sec = 960
+env_vars = ["CODEX_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"]
