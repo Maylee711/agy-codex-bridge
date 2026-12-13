@@ -66,12 +66,18 @@ function Uninstall-Codex {
 }
 
 function Uninstall-Core {
+    $exePath = Join-Path $InstallDir "bin\agy-codex-bridge.exe"
+    if (Test-Path $exePath) {
+        try { & $exePath stop-service | Out-Null } catch {}
+        Start-Sleep -Milliseconds 300
+    }
     Get-Process -Name "agy-codex-bridge" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 300
     if (Test-Path $InstallDir) {
         Remove-Item -Recurse -Force $InstallDir
         Write-Host "[Uninstall] 已移除核心安装目录: $InstallDir"
     }
+    Write-Host "[Note] 若需清理历史任务与项目状态库，请手动检查: %LOCALAPPDATA%\AgyCodexBridge\v3"
 }
 
 switch ($Target) {

@@ -1,12 +1,13 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "AGY <-> Codex Bridge",
-  "version": "2.0.0",
-  "description": "Antigravity 与 OpenAI Codex 双向通用桥接插件：按需直接调用对端完成任意任务或只读咨询，每次调用前动态拉取最新模型供选择模型与思考强度，支持多轮上下文续聊。",
+  "version": "3.3.1",
+  "description": "Codex 与 Antigravity 双向协作，支持独立常驻服务、项目授权、任务依赖、默认隔离写入、冲突预览与审批恢复。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "调用 Codex 帮我直接完成这个模块的实现与自测",
+    "后台异步调用 Codex 重构这个目录，先别阻塞我们当前对话",
     "调用 Codex 只读分析一下这段代码的并发安全性",
-    "列出当前 Antigravity 与 Codex 桥接可用的所有最新模型"
+    "刷新并列出当前 Antigravity 与 Codex 桥接可用的所有最新模型及缓存命中率"
   ]
 }

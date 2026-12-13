@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.0.0)"
+        description: "Release version tag (e.g. v3.3.1)"
         required: true
-        default: "v2.0.0"
+        default: "v3.3.1"
 
 permissions:
   contents: write
@@ -40,6 +40,10 @@ jobs:
         shell: powershell
         run: |
           Expand-Archive -Path ".\dist\agy-codex-bridge-${{ steps.ver.outputs.version }}-core-win-x64.zip" -DestinationPath ".\smoke" -Force
+          $ver = & .\smoke\bin\agy-codex-bridge.exe version
+          if ($ver -notmatch '3\.3\.1') { throw "Unexpected version: $ver" }
+          $tools = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & .\smoke\bin\agy-codex-bridge.exe mcp | ConvertFrom-Json
+          if ($tools.result.tools.Count -ne 11) { throw "Expected 11 v3 tools, got $($tools.result.tools.Count)" }
           .\smoke\bin\agy-codex-bridge.exe --help
 
       - name: Create GitHub Release

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -423,7 +423,13 @@ namespace AgyCodexBridge
             }
         }
 
+        [ThreadStatic] private static int depth;
         private static JsonNode ParseValue(string s, ref int pos)
+        {
+            if(depth>=80) throw new FormatException("JSON too deep");
+            depth++; try {return ParseItem(s,ref pos);} finally {depth--;}
+        }
+        private static JsonNode ParseItem(string s, ref int pos)
         {
             SkipWhitespace(s, ref pos);
             if (pos >= s.Length) throw new FormatException("JSON 意外结束");
@@ -481,7 +487,7 @@ namespace AgyCodexBridge
                     throw new FormatException("JSON Object 期望 ':'，位置: " + pos);
                 pos++;
                 var val = ParseValue(s, ref pos);
-                obj.Set(key, val);
+                if(obj[key]!=null) throw new FormatException("duplicated key"); obj.Set(key, val);
                 SkipWhitespace(s, ref pos);
                 if (pos >= s.Length)
                     throw new FormatException("JSON Object 未闭合");
@@ -560,6 +566,7 @@ namespace AgyCodexBridge
                 }
                 else
                 {
+                    if(c<32)throw new FormatException("JSON control character");
                     sb.Append(c);
                 }
             }
@@ -583,6 +590,8 @@ namespace AgyCodexBridge
                 while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
             }
             string raw = s.Substring(start, pos - start);
+            if(!System.Text.RegularExpressions.Regex.IsMatch(raw,@"\A-?(0|[1-9][0-9]*)(\.[0-9]+)?([Ee][+-]?[0-9]+)?\z"))
+                throw new FormatException("Invalid JSON number");
             double d = double.Parse(raw, NumberStyles.Float, CultureInfo.InvariantCulture);
             return Number(d, raw);
         }

@@ -1,0 +1,336 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Pipes;
+using System.Diagnostics;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Globalization;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using J = AgyCodexBridge.JsonNode;
+namespace AgyCodexBridge {
+internal static partial class Bridge {
+
+    static readonly HashSet<string> Owners=new HashSet<string>();
+    static readonly HashSet<string> Stopping=new HashSet<string>();
+    static readonly HashSet<string> Merging=new HashSet<string>();
+    static string Workspace(string path){
+        Check(!string.IsNullOrWhiteSpace(path)&&Regex.IsMatch(path,@"^[a-zA-Z]:[\\/]")&&Directory.Exists(path),"WORKSPACE_MUST_EXIST_LOCAL_ABSOLUTE");
+        string real=BinaryLocator.ResolveRealPath(path).TrimEnd('\\','/');
+        Check(real.Length>3&&!Overlap(real,Production?BaseDir:Home),"INVALID_WORKSPACE");
+        return real;
+    }
+    static bool Overlap(string x,string y){return (x+"\\").StartsWith(y+"\\",StringComparison.OrdinalIgnoreCase)||(y+"\\").StartsWith(x+"\\",StringComparison.OrdinalIgnoreCase);}
+    static string Root(string path){
+        for(var d=new DirectoryInfo(path);d!=null;d=d.Parent){
+            string p=Path.Combine(d.FullName,".git");if(File.Exists(p)||Directory.Exists(p))return d.FullName;
+        }return path;
+    }
+    static bool Confirm(string message){
+        if(InteractiveConfirm!=null){
+            bool? user=InteractiveConfirm(message);
+            if(user.HasValue)return user.Value;
+        }
+#if TESTBRIDGE
+        return true;
+#else
+        if(!Environment.UserInteractive)return false;
+        return System.Windows.Forms.MessageBox.Show(message,"Bridge v3.3 • 用户确认",System.Windows.Forms.MessageBoxButtons.YesNo,System.Windows.Forms.MessageBoxIcon.Warning,System.Windows.Forms.MessageBoxDefaultButton.Button2,System.Windows.Forms.MessageBoxOptions.DefaultDesktopOnly)==System.Windows.Forms.DialogResult.Yes;
+#endif
+    }
+    static J Submit(J a,string tool,J project=null,J step=null){
+        string mode=a.S("mode"),ws=Workspace(a.S("workspace")),prompt=a.S("prompt");
+        Check(mode=="read-only"||mode=="write","INVALID_MODE");
+        Check(!string.IsNullOrWhiteSpace(prompt)&&prompt.Length<=500000&&a.S("context").Length<=100000,"INVALID_PROMPT");
+        int timeout=a.GetInt("timeout_seconds",Setting("timeout_seconds",3600));
+        Check(timeout>0&&timeout<=86400,"INVALID_TIMEOUT");
+        string requested=a.GetString("isolation","smart");
+        string iso=requested=="smart"?(mode=="write"?"isolated":"shared"):requested;
+        string target=a.S("target_file").Replace('\\','/');
+        if(target!="")At(ws,target);
+        var independent=a.Has("independent_files")?AllowedFiles(J.Obj().Set("allowed_files",a["independent_files"]),ws):J.Arr();
+        var allowed=AllowedFiles(a,ws);
+        if(a.Has("allowed_files")){
+            Check(mode=="write"&&iso=="isolated","ALLOWLIST_REQUIRES_ISOLATION");
+            Check(target==""||allowed.AsArray().Any(x=>Same(x.AsString(),target)),"TARGET_NOT_ALLOWED");
+        }
+        Check(iso=="shared"||iso=="isolated","INVALID_ISOLATION");
+        Check(new[]{"auto","sync","async"}.Contains(a.GetString("execution","auto")),"INVALID_EXECUTION");
+        string key=a.S("request_id"),session=a.S("session_id"),chain=a.S("task_chain_id");
+        Check(key.Length<=128 && (chain==""||Regex.IsMatch(chain,"^[0-9a-f]{32}$")),"INVALID_ID");
+        Check(session==""||Regex.IsMatch(session,"^[a-zA-Z0-9][a-zA-Z0-9_-]{4,150}$"),"INVALID_SESSION");
+        Check(project!=null||!key.StartsWith("project:",StringComparison.OrdinalIgnoreCase),"RESERVED_REQUEST_ID");
+        var j=project==null?Agent(a):Copy(project[step.S("role")]);string backend=j.S("backend");
+        string fingerprint=Hash(J.Arr(ws,j.S("model"),j.S("effort"),mode,prompt,chain,session,a.S("context"),iso,timeout.ToString(),a.S("allow_concurrent_write"),a.S("require_changes"),target,requested).ToJson());
+        if(a.Has("independent_files"))fingerprint=Hash(fingerprint+independent.ToJson());
+        if(a.Has("allowed_files"))fingerprint=Hash(fingerprint+allowed.ToJson());
+        bool overrideLock=mode=="write"&&a.GetBool("allow_concurrent_write")&&iso=="shared";
+        if(overrideLock)Check(Confirm("允许同一工作区并发写入？\n"+ws+"\n"+Cut(Clean(prompt),250)),"CONCURRENT_WRITE_NOT_APPROVED");
+        lock(Gate){
+            Check(!shutdown,"SERVICE_STOPPING");
+            var prior=RequestId(key);
+            if(prior!=null){
+                Check(prior.S("fingerprint")==fingerprint,"REQUEST_ID_CONFLICT");
+                return View(prior,true).Set("started",true).Set("deduplicated",true);
+            }
+            if(session!=""){
+                prior=Jobs.LastOrDefault(x=>x.S("backend")==backend&&x.S("session_id")==session);
+                if(prior==null){
+                    var old=Legacy(J.Obj().Set("workspace",ws));
+                    Check(old.S("session_id")==session&&Same(old.S("workspace"),ws)&&old.S("mode")==mode&&old.S("backend")==backend,"UNBOUND_SESSION");
+                }else{
+                    Check(Same(prior.S("workspace"),ws)&&prior.S("mode")==mode&&prior.S("model")==j.S("model")&&prior.S("effort")==j.S("effort")&&(chain==""||chain==prior.S("task_chain_id")),"SESSION_SCOPE_MISMATCH");
+                    chain=prior.S("task_chain_id");
+                }
+            }
+            prior=Jobs.LastOrDefault(x=>x.S("task_chain_id")==chain);
+            if(chain!="")Check(prior!=null&&Same(prior.S("workspace"),ws),"CHAIN_SCOPE_MISMATCH");
+            if(chain=="")chain=ID();
+            string summary=Clean(a.S("context"));
+            if(prior!=null)j.Set("predecessor",prior.S("job_id"));
+            string id=ID();
+            j.Set("job_id",id).Set("task_chain_id",chain).Set("context_version",prior==null?1:prior.GetInt("context_version")+1)
+             .Set("mode",mode).Set("workspace",ws).Set("root",Root(ws)).Set("session_id",session).Set("agent",backend+"("+j.S("model")+"@"+j.S("effort")+")")
+             .Set("request_id",key).Set("fingerprint",fingerprint).Set("created_at_utc",Now()).Set("timeout_seconds",timeout)
+             .Set("isolation",iso).Set("policy",requested).Set("target_file",target).Set("concurrent",overrideLock).Set("foreground_seconds",Math.Min(800,Setting("foreground_seconds",180)))
+             .Set("require_changes",a.GetBool("require_changes"))
+             .Set("background",tool=="bridge_start"||a.S("execution")=="async").Set("cache_hit_rate","unavailable");
+            if(a.Has("independent_files"))j.Set("independent_files",independent);
+            if(a.Has("allowed_files"))j.Set("allowed_files",allowed);
+            else if(mode=="write"&&iso=="isolated"&&target!="")j.Set("allowed_files",J.Arr(target));
+            if(project!=null)j.Set("project_id",project.S("id")).Set("project_revision",project.GetInt("revision")).Set("step_id",step.S("id")).Set("declared_risk",step.S("risk"));
+            Atomic(PathFor(j,"input.json"),J.Obj().Set("prompt",prompt).Set("context",summary).ToJson());
+            Atomic(PathFor(j,"context.json"),J.Obj().Set("summary",summary).Set("version",j.GetInt("context_version")).ToJson());
+            if(project!=null)step.Set("job_id",id);
+            State(j,"queued","Accepted");IndexJob(j);Enqueue(j);
+            return View(j,false).Set("started",true);
+        }
+    }
+    static bool Blocks(J x,J j){
+        if(!Active(x)||x==j)return false;
+        if(x.S("task_chain_id")==j.S("task_chain_id"))return true;
+        if(x.S("mode")!="write"||j.S("mode")!="write"||!Overlap(x.S("root"),j.S("root")))return false;
+        return !j.GetBool("concurrent")&&(j.S("policy")=="smart"&&x.S("policy")=="smart"||j.S("isolation")!="isolated"||x.S("isolation")!="isolated");
+    }
+    static bool Ready(J j){
+        if(j.S("project_id")!=""&&(!Granted(j)||!CanDispatch(ProjectOf(j))))return false;
+        if(Owners.Count>=Slots())return false;
+        foreach(var x in Pending){
+            if(x==j)break;
+            if(Blocks(x,j))return false;
+        }
+        return !Jobs.Any(x=>Owners.Contains(x.S("job_id"))&&Blocks(x,j));
+    }
+    static readonly List<J> Pending=new List<J>();
+    static void Enqueue(J j){
+        j.Set("queue_seq",DateTime.UtcNow.Ticks.ToString());Save(j);
+        Pending.Add(j);Schedule();
+    }
+    static void Schedule(){
+        foreach(var j in FairQueue()){
+            if(!Active(j)){Pending.Remove(j);continue;}
+            if(!Ready(j))continue;
+            Pending.Remove(j);Owners.Add(j.S("job_id"));
+            j.Set("started_at_utc",Now()).Set("finished_at_utc","");
+            State(j,"starting","Starting worker");
+            Task.Factory.StartNew(()=>{
+                try{Run(j);}
+                catch(Exception e){
+                    lock(Gate){
+                        try{State(j,"interrupted","Worker stopped. Inspect checkpoint before resuming. "+Clean(e.Message));}catch{j.Set("status","interrupted");}
+                    }
+                }finally{
+                    lock(Gate){
+                        string id=j.S("job_id");
+                        Merging.Remove(id);Owners.Remove(id);Stopping.Remove(id);
+                        last=DateTime.UtcNow;Monitor.PulseAll(Gate);Schedule();TickProjects();
+                    }
+                }
+            },TaskCreationOptions.LongRunning);
+        }
+    }
+    static J Cancel(J j){
+        if(!Active(j)){
+            if(j.GetBool("recovery_required")||j.GetBool("delivery_pending"))return Err("RECOVERY_PENDING","Check committed files before making changes");
+            if(new[]{"waiting_approval","interrupted","budget_hold","held","conflict","timed_out","failed"}.Contains(j.S("status"))){
+                j.Set("cancelled",true).Set("pending_merge",false).Set("repair_pending",false).Set("budget_merge",false);
+                State(j,"cancelled","Pending continuation cancelled");SyncStep(j);
+                return View(j,false).Set("already_finished",false).Set("cancelled",true);
+            }
+            return View(j,false).Set("already_finished",true).Set("cancelled",j.S("status")=="cancelled");
+        }
+        if(j.S("phase")=="committing"||j.GetBool("delivery_pending"))return Err("MERGE_IN_PROGRESS","Atomic apply already in progress. Inspect final status.");
+        if(j.S("status")=="queued"){Pending.Remove(j);State(j,"cancelled","Cancelled before launch");Schedule();}
+        else{
+            Stopping.Add(j.S("job_id"));State(j,"stopping","Waiting for process exit");
+            var wait=Stopwatch.StartNew();
+            while(Active(j)&&wait.ElapsedMilliseconds<6000)Monitor.Wait(Gate,100);
+        }
+        return View(j,false).Set("cancelled",j.S("status")=="cancelled");
+    }
+    static string ApprovalStamp(J j){
+        return Hash(J.Arr(j.S("review_hash"),j.S("reviewed_candidate"),j.S("updated_at_utc"),
+            j.Has("review")?j["review"].ToJson():"",j.GetBool("pending_merge").ToString()).ToJson());
+    }
+    static J Decide(J a){
+        J j;string question,stamp;
+        lock(Gate){
+            j=Find(a);Check(j!=null&&a.Has("job_id")&&j.S("status")=="waiting_approval","NOT_WAITING_APPROVAL");
+            if(a.S("action")=="approve"&&!j.GetBool("pending_merge"))
+                Check(!string.IsNullOrWhiteSpace(a.S("prompt")),"Provide explicit resume instructions after reviewing checkpoint.");
+            CheckFileControl(j,a);CheckProjectContinuation(j);
+            stamp=ApprovalStamp(j);
+            question=(j.Has("review")?Cut(j["review"].ToJson(),6000)+"\n":"")+"任务 "+j.S("job_id")+"\n"+j.S("workspace")+"\n"+j.S("message")+"\n"+Cut(Clean(a.S("prompt")),500)+"\n确认 "+a.S("action")+"？权限边界不自动扩大。";
+        }
+        Check(Confirm(question),"USER_CONFIRMATION_REQUIRED");
+        lock(Gate){
+            Check(j.S("status")=="waiting_approval"&&stamp==ApprovalStamp(j),"APPROVAL_EXPIRED");
+            CheckFileControl(j,a);CheckProjectContinuation(j);
+            if(a.S("action")=="approve"&&ProjectOf(j)!=null)Check(CanDispatch(ProjectOf(j)),"RECLAIM_OR_CONTINUE_BEFORE_APPROVAL");
+            J result;
+            if(a.S("action")=="reject"){State(j,"cancelled","Rejected by user");result=View(j,false);}
+            else if(j.GetBool("pending_merge"))result=QueueMerge(j,j.S("review_hash"));
+            else result=Resume(j,a,true);
+            Sql("INSERT INTO approvals VALUES("+Q(j.S("job_id"))+","+Q(Now())+","+Q(a.S("action"))+","+Q(Cut(Clean(a.S("prompt")),500))+");");
+            return result;
+        }
+    }
+    static J Resume(J j,J args,bool approval){
+        CheckFileControl(j,args);CheckProjectContinuation(j);
+        Check(approval||new[]{"interrupted","conflict","timed_out","failed"}.Contains(j.S("status")),"NOT_RESUMABLE");
+        Check(!string.IsNullOrWhiteSpace(args.S("prompt")),"Provide explicit resume instructions after reviewing checkpoint.");
+        Check(!Owners.Contains(j.S("job_id"))&&!j.GetBool("delivery_pending"),"JOB_BUSY");
+        Check(!j.GetBool("has_unmerged")||j.GetBool("snapshot_ready"),"INCOMPLETE_SNAPSHOT: inspect the copy and submit a fresh task");
+        Check(Same(Workspace(j.S("workspace")),j.S("workspace")),"WORKSPACE_CHANGED");
+        Check(!j.GetBool("recovery_required")&&!File.Exists(PathFor(j,"journal.json")),"RECOVERY_PENDING");
+        string file=PathFor(j,"input.json");
+        var input=J.Parse(Read(file));
+        input.Set("prompt",Cut(input.S("prompt"),400000)+"\n已完成的部分不要重做。先核对当前目录与任务检查点，再按以下指示继续。\n"+Cut(args.S("prompt"),100000));
+        Atomic(file,input.ToJson());
+        string previous=PathFor(j,"attempts\\"+ID());
+        Directory.CreateDirectory(previous);
+        foreach(var name in new[]{"response.txt","changes.json","checkpoint.json","delta.json"}){
+            var original=PathFor(j,name);
+            if(File.Exists(original))File.Move(original,Path.Combine(previous,name));
+        }
+        j.Set("diff_complete",false).Set("changed_files_total",0).Set("local_merge",false).Set("choices",J.Obj()).Set("conflicts",J.Arr()).Set("repair_pending",false).Set("budget_merge",false).Set("review_seen",false).Set("approval_hash","").Set("pending_merge",false)
+            .Set("validation","").Set("repair_rounds",0).Set("tool_warning",false);
+        j.Set("resumes",j.GetInt("resumes")+1).Set("timed_out",false).Set("cancelled",false);
+        if(!approval)j.Set("spent",0);
+        State(j,"queued","Resume requested");Enqueue(j);
+        return View(j,false).Set("started",true);
+    }
+    static void CheckStop(J j,Stopwatch watch){
+        lock(Gate){
+            if(Stopping.Contains(j.S("job_id")))throw new OperationCanceledException();
+            if(j.S("project_id")!=""&&!Granted(j))throw new OperationCanceledException();
+            if(watch.Elapsed.TotalSeconds+j.GetInt("spent")>=j.GetInt("timeout_seconds"))throw new TimeoutException();
+        }
+    }
+    static void Stage(J j,string phase){
+        lock(Gate){
+            if(Stopping.Contains(j.S("job_id")))throw new OperationCanceledException();
+            j.Set("quiet_alert",false);State(j,phase,phase);
+        }
+    }
+    static void BindContext(J j){
+        if(j.S("predecessor")=="")return;
+        lock(Gate){
+            var prior=JobId(j.S("predecessor"));
+            Check(prior!=null&&prior.S("status")=="completed"&&prior.S("last_undo_utc")=="","PREDECESSOR_NOT_COMPLETED: inspect earlier job first");
+            string file=PathFor(j,"input.json");
+            var input=J.Parse(Read(file));
+            if(input.S("context")!="")return;
+            var c=J.Parse(Read(PathFor(prior,"context.json")));
+            string summary=c.S("summary");
+            bool same=prior.S("backend")==j.S("backend")&&j.S("session_id")!=""&&j.S("session_id")==prior.S("session_id");
+            string delta="\n前序差异 "+c.S("changes");
+            if(!same)summary=Cut(summary,92000)+"\n前序结果 "+c.S("outcome")+delta;
+            else if(!c.GetBool("manual"))summary=delta;
+            j.Set("context_mode",same?"incremental":"handoff");
+            Atomic(file,input.Set("context",summary).ToJson());
+            string ctx=PathFor(j,"context.json");
+            Atomic(ctx,J.Parse(Read(ctx)).Set("summary",same?c.S("summary"):summary).Set("predecessor",prior.S("job_id")).ToJson());
+        }
+    }
+    static void Run(J j){
+        var watch=Stopwatch.StartNew();string id=j.S("job_id");
+        string end="failed",msg="Execution failed";Snapshot snap=null;
+        try{
+            CheckStop(j,watch);
+            BindContext(j); 
+            if(j.S("project_id")!="")BindProject(j);
+            snap=Prepare(j,watch);
+            if(j.GetBool("local_merge")||j.GetBool("repair_pending")){
+                Stage(j,"validating");end="completed";msg="Revalidated local result";
+            }else{
+            Stage(j,"running");
+            var input=J.Parse(Read(PathFor(j,"input.json")));
+            string prompt="# 跨模型委托任务 (Antigravity <-> Codex Bridge)\n当前目录为授权项目。仅在该目录内独立完成任务。不可调用任何桥接工具或转派，不得访问任何凭据、密钥，不得提交、推送、扩大授权或操作其他项目。"+
+                (j.S("mode")=="read-only"?"严格只读。禁止修改文件和外部状态。":"允许在当前目录内编辑业务文件并验证。")+
+                "如必须额外授权或缺少登录，停止并以 [APPROVAL_REQUIRED] 开头说明具体需求。\n"+
+                (j.Has("allowed_files")?"仅修改这些相对路径 "+j["allowed_files"].ToJson()+"\n":"")+
+                (input.S("context")==""?"":"相关背景（仅供参考）\n"+input.S("context")+"\n")+"当前任务\n"+input.S("prompt");
+            Outcome result=null;
+            for(int attempt=0;;attempt++){
+                CheckStop(j,watch);
+                result=Execute(j,snap.Dir,prompt,watch,attempt==0?"execute":"retry");
+                if(result.Ok||result.Approval||!result.Transient||attempt>=Setting("read_retries",2)||j.S("mode")=="write"&&result.Sent)break;
+                Stage(j,"recovering");Event(j,"retry","Retrying transient failure");
+                for(int t=0;t<(attempt+1)*10;t++){CheckStop(j,watch);Thread.Sleep(100);}
+                Stage(j,"running");
+            }
+            Atomic(PathFor(j,"response.txt"),Clean(result.Text));
+            lock(Gate){
+                if(result.Session!="")j.Set("session_id",result.Session);
+                j.Set("cache_hit_rate",result.Rate).Set("backend_ms",result.Ms);
+                if(result.Input>=0)j.Set("input_tokens",result.Input);
+                if(result.Cached>=0)j.Set("cached_tokens",result.Cached);
+                if(result.Output>=0)j.Set("output_tokens",result.Output);
+            }
+            CheckStop(j,watch);
+            if(result.Approval){end="waiting_approval";msg=Cut(Clean(result.Text+" "+result.Error),400);}
+            else if(result.Ok){
+                Stage(j,"validating");
+                end="completed";msg="Completed";
+            }else {msg=Cut(Clean(result.Error),700);if(j.S("mode")=="write"&&result.Sent)end="interrupted";}
+            }
+        }catch(PausedWork){end="held";msg="Paused before model call";snap=null;}catch(QuotaException){end="budget_hold";msg="Budget exhausted before model call";snap=null;}catch(OperationCanceledException){end="cancelled";msg="Stopped";}
+        catch(TimeoutException){end="timed_out";msg="Execution deadline reached";}
+        catch(Exception e){msg=Clean(e.Message);if(j.S("mode")=="write"&&snap!=null)end="interrupted";}
+        try{
+            if(snap!=null)Collect(j,snap,watch,ref end,ref msg);
+        }catch(Exception e){
+            if(e is PausedWork){end="held";j.Set("local_merge",!j.GetBool("repair_pending"));}
+            else if(e is QuotaException){end="budget_hold";j.Set("budget_merge",!j.GetBool("repair_pending"));}
+            else if(end!="cancelled"&&end!="timed_out")end=e is OperationCanceledException?"cancelled":e is TimeoutException?"timed_out":"conflict";
+            msg=Clean(e.Message);
+            lock(Gate){
+                if(snap.Isolated)j.Set("has_unmerged",!j.GetBool("delivery_pending"));
+                else {end="interrupted";msg="SHARED_WORKSPACE_MAY_HAVE_CHANGED "+msg;}
+            }
+        }
+        lock(Gate){
+            if(j.GetBool("delivery_pending")&&!j.GetBool("recovery_required"))end="completed";
+            if(Stopping.Remove(id)&&end!="completed"){end="cancelled";msg="Cancellation confirmed";}
+            Merging.Remove(id);
+            if(end!="completed")Retire(j.S("task_chain_id"));
+            j.Set("cancelled",end=="cancelled").Set("timed_out",end=="timed_out").Set("duration_seconds",Math.Round(watch.Elapsed.TotalSeconds,2)).Set("spent",j.GetInt("spent")+(int)watch.Elapsed.TotalSeconds);
+            try{
+                Atomic(PathFor(j,"checkpoint.json"),Copy(j).Set("status",end).Set("message",msg).ToJson());
+                var ctx=J.Parse(Read(PathFor(j,"context.json")));
+                Atomic(PathFor(j,"context.json"),ctx.Set("status",end).Set("outcome",Cut(Clean(Read(PathFor(j,"response.txt"))),1500)).Set("changes",Cut(Read(PathFor(j,"changes.json")),3000)).ToJson());
+            }catch(Exception e){msg+=" Checkpoint warning: "+e.Message;}
+            State(j,end,msg);
+            Monitor.PulseAll(Gate);
+        }
+    }
+
+}
+}

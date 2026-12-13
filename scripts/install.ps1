@@ -41,8 +41,36 @@ function Render-Template([string]$Text) {
     return $Text.Replace("{{BRIDGE_EXE_JSON_PATH}}", $exeJsonPath).Replace("{{BRIDGE_EXE_PATH}}", $exePath)
 }
 
+function Copy-CoreSupportFiles([string]$SourceBaseDir) {
+    foreach ($f in @("notify.ps1", "settings.example.json")) {
+        $src = Join-Path $SourceBaseDir $f
+        if (Test-Path $src) {
+            Copy-Item -Force $src (Join-Path $binDir $f)
+        }
+    }
+}
+
+function Ensure-BridgeDataConfig {
+    $baseDir = if (-not [string]::IsNullOrWhiteSpace($env:BRIDGE_V3_BASE)) {
+        [System.IO.Path]::GetFullPath($env:BRIDGE_V3_BASE)
+    } else {
+        Join-Path $env:LOCALAPPDATA "AgyCodexBridge\v3"
+    }
+    $cfgDir = Join-Path $baseDir "config"
+    $cfgFile = Join-Path $cfgDir "settings.json"
+    New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+
+    if (-not (Test-Path $cfgFile)) {
+        $example = Join-Path $binDir "settings.example.json"
+        if (Test-Path $example) {
+            Copy-Item -Force $example $cfgFile
+            Write-Host "      已初始化默认 Bridge 配置 -> $cfgFile"
+        }
+    }
+}
+
 function Install-Core {
-    Write-Host "[1/3] 正在安装核心桥接引擎 -> $InstallDir"
+    Write-Host "[1/3] 正在安装核心桥接引擎 (v3.3.1) -> $InstallDir"
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
     $prebuiltExe = Join-Path $repoRoot "bin\agy-codex-bridge.exe"
@@ -57,6 +85,8 @@ function Install-Core {
         } else {
             Set-Content -Path (Join-Path $binDir "bridge.cmd") -Encoding ASCII -Value "@echo off`r`n`"%~dp0agy-codex-bridge.exe`" %*`r`n"
         }
+        Copy-CoreSupportFiles (Join-Path $repoRoot "bin")
+        Copy-CoreSupportFiles $coreRoot
         Write-Host "      已复制预编译二进制 -> $exePath"
     }
     elseif (Test-Path $buildScript) {
@@ -65,11 +95,14 @@ function Install-Core {
     elseif (Test-Path $prebuiltExe) {
         Copy-Item -Force $prebuiltExe $exePath
         Set-Content -Path (Join-Path $binDir "bridge.cmd") -Encoding ASCII -Value "@echo off`r`n`"%~dp0agy-codex-bridge.exe`" %*`r`n"
+        Copy-CoreSupportFiles (Join-Path $repoRoot "bin")
         Write-Host "      已复制预编译二进制 -> $exePath"
     }
     else {
         throw "未找到源码编译脚本 ($buildScript) 或预编译二进制 ($prebuiltExe)。"
     }
+
+    Ensure-BridgeDataConfig
 }
 
 function Install-AntigravityPlugin {
@@ -151,11 +184,12 @@ function Install-CodexSkill {
             Copy-Item -Force $agentsPath "$agentsPath.bak"
             $existing = Read-Utf8 $agentsPath
             $markerPattern = '(?s)<!-- agy-codex-bridge:start -->.*?<!-- agy-codex-bridge:end -->'
+            $legacyPattern = '(?ms)^# Codex <-> Antigravity 双向通用桥接规则.*?(?=^---|\z)'
             if ([regex]::IsMatch($existing, $markerPattern)) {
                 $updated = [regex]::Replace($existing, $markerPattern, $wrappedBlock, 1)
-            } elseif ($existing -match '# Codex <-> Antigravity 双向通用桥接规则') {
-                Write-Host "      检测到 $agentsPath 已存在旧版桥接规则，跳过重复追加（如需覆盖请手动清理）。"
-                $updated = $existing
+            } elseif ([regex]::IsMatch($existing, $legacyPattern)) {
+                $updated = [regex]::Replace($existing, $legacyPattern, ($wrappedBlock + "`r`n`r`n"), 1)
+                Write-Host "      已自动将旧版桥接规则升级为 v3.3.1（保留其余自定义规则）。"
             } else {
                 $sep = if ($existing.EndsWith("`n")) { "`r`n" } else { "`r`n`r`n" }
                 $updated = $existing + $sep + $wrappedBlock + "`r`n"
@@ -191,7 +225,12 @@ switch ($Target) {
 
 if (Test-Path $exePath) {
     Write-Host ""
-    Write-Host "[Verify] 正在执行 doctor 自检..."
+    Write-Host "[Verify] 正在执行版本与健康检查..."
+    $ver = & $exePath version
+    Write-Host "      Bridge 版本: $ver"
+    & $exePath system --action health
+    Write-Host ""
+    Write-Host "[Verify] 正在执行 doctor 模型目录探测..."
     & $exePath doctor
 }
 

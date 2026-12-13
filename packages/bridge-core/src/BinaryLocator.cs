@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace AgyCodexBridge
@@ -17,6 +16,7 @@ namespace AgyCodexBridge
     {
         private static string _cachedAgyPath;
         private static string _cachedCodexPath;
+        private static string _cachedGitPath;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateFileW(
@@ -35,10 +35,6 @@ namespace AgyCodexBridge
             uint cchFilePath,
             uint dwFlags);
 
-        /// <summary>
-        /// 将可能包含 NTFS Junction / SymbolicLink 的路径解析为真实物理路径，
-        /// 避免 Codex 安全文件检查器报 "path contains a reparse point"。
-        /// </summary>
         public static string ResolveRealPath(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return path;
@@ -51,7 +47,6 @@ namespace AgyCodexBridge
                 const uint OPEN_EXISTING = 3;
                 const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 
-                // 若目标尚不存在，则先解析已存在的最近祖先目录再拼接剩余相对段
                 if (!File.Exists(full) && !Directory.Exists(full))
                 {
                     string parent = Path.GetDirectoryName(full);
@@ -120,7 +115,7 @@ namespace AgyCodexBridge
         {
             get
             {
-                string dir = Path.Combine(BridgeRootDir, "cache");
+                string dir = Path.Combine(Bridge.Home, "cache");
                 Directory.CreateDirectory(dir);
                 return dir;
             }
@@ -142,20 +137,17 @@ namespace AgyCodexBridge
 
         public static string ResolveAgyBinary()
         {
+            string envBin = Environment.GetEnvironmentVariable("AGY_BIN");
+            if (!string.IsNullOrWhiteSpace(envBin) && File.Exists(envBin))
+                return envBin;
+
             if (!string.IsNullOrEmpty(_cachedAgyPath) && File.Exists(_cachedAgyPath))
                 return _cachedAgyPath;
 
-            // 1. 环境变量显式指定
-            string envBin = Environment.GetEnvironmentVariable("AGY_BIN");
-            if (!string.IsNullOrWhiteSpace(envBin) && File.Exists(envBin))
-                return _cachedAgyPath = envBin;
-
-            // 2. PATH 搜索
             string fromPath = FindInPath("agy.exe");
             if (!string.IsNullOrEmpty(fromPath))
                 return _cachedAgyPath = fromPath;
 
-            // 3. 默认用户安装位置
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string defaultBin = Path.Combine(localAppData, "agy", "bin", "agy.exe");
             if (File.Exists(defaultBin))
@@ -166,20 +158,32 @@ namespace AgyCodexBridge
 
         public static string ResolveCodexBinary()
         {
+            string portable = Path.Combine(BridgeRootDir, @"runtime\node_modules\@openai\codex\vendor\x86_64-pc-windows-msvc\bin\codex.exe");
+            if (File.Exists(portable)) return portable;
+            string envBin = Environment.GetEnvironmentVariable("CODEX_BIN");
+            if (!string.IsNullOrWhiteSpace(envBin) && File.Exists(envBin))
+                return envBin;
+
             if (!string.IsNullOrEmpty(_cachedCodexPath) && File.Exists(_cachedCodexPath))
                 return _cachedCodexPath;
 
-            // 1. 环境变量显式指定
-            string envBin = Environment.GetEnvironmentVariable("CODEX_BIN");
-            if (!string.IsNullOrWhiteSpace(envBin) && File.Exists(envBin))
-                return _cachedCodexPath = envBin;
-
-            // 2. PATH 搜索
-            string fromPath = FindInPath("codex.exe") ?? FindInPath("codex.cmd");
+            string fromPath = FindInPath("codex.exe");
             if (!string.IsNullOrEmpty(fromPath))
                 return _cachedCodexPath = fromPath;
 
-            // 3. 扫描 WindowsApps 下的 OpenAI.Codex_* 包（按目录名倒序取最新版本）
+            // 本地持久化路径缓存（实时校验 File.Exists，避免每次新进程启动 PowerShell Get-AppxPackage 耗时 ~900ms）
+            string pathCacheFile = Path.Combine(CacheDir, "codex-bin-path.txt");
+            try
+            {
+                if (File.Exists(pathCacheFile))
+                {
+                    string saved = File.ReadAllText(pathCacheFile, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(saved) && File.Exists(saved))
+                        return _cachedCodexPath = saved;
+                }
+            }
+            catch { }
+
             try
             {
                 string winApps = @"C:\Program Files\WindowsApps";
@@ -191,16 +195,15 @@ namespace AgyCodexBridge
                     {
                         string candidate = Path.Combine(dirs[i], "app", "resources", "codex.exe");
                         if (File.Exists(candidate))
+                        {
+                            SaveCachedCodexPath(pathCacheFile, candidate);
                             return _cachedCodexPath = candidate;
+                        }
                     }
                 }
             }
-            catch
-            {
-                // 若 WindowsApps 父目录枚举受限，回退到 PowerShell Get-AppxPackage 精准读取
-            }
+            catch { }
 
-            // 4. 通过 PowerShell Get-AppxPackage OpenAI.Codex 回退定位
             try
             {
                 var psi = new ProcessStartInfo
@@ -221,15 +224,48 @@ namespace AgyCodexBridge
                     {
                         string candidate = Path.Combine(loc, "app", "resources", "codex.exe");
                         if (File.Exists(candidate))
+                        {
+                            SaveCachedCodexPath(pathCacheFile, candidate);
                             return _cachedCodexPath = candidate;
+                        }
                     }
                 }
             }
-            catch
-            {
-                // 忽略异常
-            }
+            catch { }
 
+            return null;
+        }
+
+        private static void SaveCachedCodexPath(string cacheFile, string resolvedPath)
+        {
+            try
+            {
+                File.WriteAllText(cacheFile, resolvedPath ?? "", new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        public static string ResolveGitBinary()
+        {
+            if (!string.IsNullOrEmpty(_cachedGitPath) && File.Exists(_cachedGitPath))
+                return _cachedGitPath;
+
+            string fromPath = FindInPath("git.exe");
+            if (!string.IsNullOrEmpty(fromPath))
+                return _cachedGitPath = fromPath;
+
+            string[] candidates = new[]
+            {
+                @"C:\Program Files\Git\cmd\git.exe",
+                @"C:\Program Files\Git\bin\git.exe",
+                @"C:\Program Files (x86)\Git\cmd\git.exe",
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Git", "cmd", "git.exe")
+            };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (File.Exists(candidates[i]))
+                    return _cachedGitPath = candidates[i];
+            }
             return null;
         }
 
@@ -246,10 +282,7 @@ namespace AgyCodexBridge
                     string full = Path.Combine(dir, exeName);
                     if (File.Exists(full)) return full;
                 }
-                catch
-                {
-                    // 忽略非法路径片段
-                }
+                catch { }
             }
             return null;
         }
@@ -272,13 +305,17 @@ namespace AgyCodexBridge
                 psi.EnvironmentVariables["LOCALAPPDATA"] = localAppData;
         }
 
-        public static JsonNode BuildDoctorReport()
+        public static JsonNode BuildDoctorReport(bool forceRefresh = false)
         {
+            var agyReport = ModelCatalog.ReadAgy(forceRefresh).Report(ResolveAgyBinary(), true);
+            var codexReport = ModelCatalog.ReadCodex().Report(ResolveCodexBinary(), false)
+                .Set("codex_home", ResolveCodexHome());
             return JsonNode.Obj()
+                .Set("bridge_version", Bridge.Version)
                 .Set("bridge_root", BridgeRootDir)
-                .Set("agy", ModelCatalog.ReadAgy().Report(ResolveAgyBinary(), true))
-                .Set("codex", ModelCatalog.ReadCodex().Report(ResolveCodexBinary(), false)
-                    .Set("codex_home", ResolveCodexHome()));
+                .Set("catalog_cache", ModelCatalog.ReadCacheStatsReport())
+                .Set("agy", agyReport)
+                .Set("codex", codexReport);
         }
     }
 }

@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v2.0.0"
+    [string]$Version = "v3.3.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,12 +41,14 @@ function New-ZipFromDir([string]$SourceDir, [string]$ZipPath) {
     Write-Host "[Package] 生成分包 -> $ZipPath"
 }
 
-# 2. 分包 1: bridge-core (含预编译 exe + 源码)
+# 2. 分包 1: bridge-core (含预编译 exe + 辅助脚本 + 源码)
 $coreStage = Join-Path $stageRoot "core"
 New-Item -ItemType Directory -Force -Path $coreStage | Out-Null
 Copy-Item -Recurse -Force $buildOut (Join-Path $coreStage "bin")
 Copy-Item -Recurse -Force (Join-Path $repoRoot "packages\bridge-core\src") (Join-Path $coreStage "src")
 Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\build.ps1") (Join-Path $coreStage "build.ps1")
+Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\notify.ps1") (Join-Path $coreStage "notify.ps1")
+Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\settings.example.json") (Join-Path $coreStage "settings.example.json")
 Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\README.md") (Join-Path $coreStage "README.md")
 Copy-Item -Force (Join-Path $repoRoot "LICENSE") (Join-Path $coreStage "LICENSE")
 New-ZipFromDir $coreStage (Join-Path $distDir "agy-codex-bridge-$Version-core-win-x64.zip")

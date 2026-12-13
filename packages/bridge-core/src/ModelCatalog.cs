@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
@@ -9,6 +10,8 @@ namespace AgyCodexBridge
 {
     internal sealed class ModelCatalog
     {
+        public const int DefaultCacheTtlSeconds = 600;
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
         private static readonly string[] AgyEfforts = { "low", "medium", "high", "xhigh", "max" };
         private static readonly string[] KnownEfforts = { "low", "medium", "high", "xhigh", "max", "ultra" };
         private readonly JsonNode models = JsonNode.Arr();
@@ -17,12 +20,137 @@ namespace AgyCodexBridge
         public readonly HashSet<string> Ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string source = "unavailable";
         private DateTime? observed;
+        private double? cacheAgeSeconds;
         private string note;
+
+        public static int GetCacheTtlSeconds()
+        {
+            string raw = Environment.GetEnvironmentVariable("AGY_BRIDGE_MODEL_CACHE_TTL_SEC");
+            int v;
+            if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw.Trim(), out v) && v >= 0)
+            {
+                return v;
+            }
+            return Bridge.Setting("catalog_ttl_seconds", DefaultCacheTtlSeconds);
+        }
+
+        private static string GetStatsFilePath()
+        {
+            return Path.Combine(BinaryLocator.CacheDir, "catalog-stats.json");
+        }
+
+        private static void UpdateStats(int addHit, int addMiss, int addSkipped, int addStaleFallback)
+        {
+            try
+            {
+                string statsPath = GetStatsFilePath();
+                long hits = 0;
+                long misses = 0;
+                long skipped = 0;
+                long stale = 0;
+
+                if (File.Exists(statsPath))
+                {
+                    using (var fs = new FileStream(statsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        JsonNode existing;
+                        if (JsonNode.TryParse(sr.ReadToEnd(), out existing) && existing.Kind == JsonKind.Object)
+                        {
+                            hits = (long)existing.GetInt("hits", 0);
+                            misses = (long)existing.GetInt("misses", 0);
+                            skipped = (long)existing.GetInt("skipped_agy_probes", 0);
+                            stale = (long)existing.GetInt("stale_fallbacks", 0);
+                        }
+                    }
+                }
+
+                hits += addHit;
+                misses += addMiss;
+                skipped += addSkipped;
+                stale += addStaleFallback;
+
+                var updated = BuildStatsObject(hits, misses, skipped, stale);
+                string temp = statsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, updated.ToJson(true), Utf8NoBom);
+                    if (File.Exists(statsPath)) File.Replace(temp, statsPath, null);
+                    else File.Move(temp, statsPath);
+                }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                }
+            }
+            catch
+            {
+                // 统计写入异常绝不影响主调用
+            }
+        }
+
+        public static void RecordSkippedAgyProbe()
+        {
+            UpdateStats(0, 0, 1, 0);
+        }
+
+        public static JsonNode ReadCacheStatsReport()
+        {
+            long hits = 0;
+            long misses = 0;
+            long skipped = 0;
+            long stale = 0;
+            try
+            {
+                string statsPath = GetStatsFilePath();
+                if (File.Exists(statsPath))
+                {
+                    using (var fs = new FileStream(statsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (var sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        JsonNode existing;
+                        if (JsonNode.TryParse(sr.ReadToEnd(), out existing) && existing.Kind == JsonKind.Object)
+                        {
+                            hits = (long)existing.GetInt("hits", 0);
+                            misses = (long)existing.GetInt("misses", 0);
+                            skipped = (long)existing.GetInt("skipped_agy_probes", 0);
+                            stale = (long)existing.GetInt("stale_fallbacks", 0);
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return BuildStatsObject(hits, misses, skipped, stale);
+        }
+
+        private static JsonNode BuildStatsObject(long hits, long misses, long skipped, long stale)
+        {
+            long agyTotal = hits + misses;
+            long effectiveHits = hits;
+            long effectiveTotal = effectiveHits + misses;
+
+            string hitRate = effectiveTotal > 0
+                ? ((effectiveHits * 100.0 / effectiveTotal).ToString("F1", CultureInfo.InvariantCulture) + "%")
+                : "n/a";
+            string agyTtlHitRate = agyTotal > 0
+                ? ((hits * 100.0 / agyTotal).ToString("F1", CultureInfo.InvariantCulture) + "%")
+                : "n/a";
+
+            return JsonNode.Obj()
+                .Set("ttl_seconds", GetCacheTtlSeconds())
+                .Set("cache_hit_rate", hitRate)
+                .Set("agy_ttl_hit_rate", agyTtlHitRate)
+                .Set("hits", hits)
+                .Set("misses", misses)
+                .Set("skipped_agy_probes", skipped)
+                .Set("stale_fallbacks", stale);
+        }
 
         private static string ModelTier(string id)
         {
             if (string.IsNullOrWhiteSpace(id)) return null;
-            return Array.Find(KnownEfforts, tier => id.EndsWith("-" + tier, StringComparison.OrdinalIgnoreCase));
+            return Array.Find(KnownEfforts, delegate(string tier) { return id.EndsWith("-" + tier, StringComparison.OrdinalIgnoreCase); });
         }
 
         public static bool HasEmbeddedTier(string id)
@@ -59,8 +187,14 @@ namespace AgyCodexBridge
 
         public JsonNode Report(string binary, bool includeFamilies = false)
         {
-            var report = JsonNode.Obj().Set("installed", !string.IsNullOrEmpty(binary))
-                .Set("binary_path", binary ?? "").Set("models_source", source);
+            var report = JsonNode.Obj()
+                .Set("installed", !string.IsNullOrEmpty(binary))
+                .Set("binary_path", binary ?? "")
+                .Set("models_source", source);
+            if (cacheAgeSeconds.HasValue)
+            {
+                report.Set("cache_age_seconds", Math.Round(cacheAgeSeconds.Value, 1));
+            }
             if (includeFamilies)
             {
                 report.Set("model_families", BuildFamilies());
@@ -113,7 +247,6 @@ namespace AgyCodexBridge
                 }
                 else
                 {
-                    // 无档位后缀的独立固定配置模型（如 Orchestrator 系列）：agy CLI 不允许对其传 --effort
                     obj.Set("effort_configurable", false);
                     obj.Set("supported_efforts", JsonNode.Arr("default"));
                 }
@@ -129,7 +262,8 @@ namespace AgyCodexBridge
             if (backend == BackendKind.Agy)
             {
                 if (fixedEffortModels.Contains(m)) return false;
-                if (Ids.Contains(m) && ModelTier(m) == null && Array.FindAll(AgyEfforts, e => Ids.Contains(m + "-" + e)).Length == 0)
+                if (Ids.Contains(m) && ModelTier(m) == null &&
+                    Array.FindAll(AgyEfforts, delegate(string e) { return Ids.Contains(m + "-" + e); }).Length == 0)
                     return false;
             }
             return true;
@@ -149,7 +283,6 @@ namespace AgyCodexBridge
                 return model;
             }
 
-            // Antigravity 分支
             if (model == null)
             {
                 if (!isDefaultEffort && Array.IndexOf(AgyEfforts, normEffort) < 0)
@@ -160,17 +293,16 @@ namespace AgyCodexBridge
             string tier = ModelTier(model);
             string baseFamily = tier != null ? model.Substring(0, model.Length - tier.Length - 1) : model;
 
-            // 1. 独立固定配置模型（如 Orchestrator 系列）：本身不支持 --effort，直接返回模型 ID
             if (fixedEffortModels.Contains(baseFamily) ||
-                (Ids.Contains(baseFamily) && tier == null && Array.FindAll(AgyEfforts, e => Ids.Contains(baseFamily + "-" + e)).Length == 0))
+                (Ids.Contains(baseFamily) && tier == null &&
+                 Array.FindAll(AgyEfforts, delegate(string e) { return Ids.Contains(baseFamily + "-" + e); }).Length == 0))
             {
                 return baseFamily;
             }
 
-            // 2. 多档位模型家族（带 -low / -medium / -high / -xhigh / -max 后缀的模型）
             if (isDefaultEffort)
             {
-                if (tier != null && Ids.Contains(model)) return model; // 已传入带具体档位的完整 ID（如 <family>-high）
+                if (tier != null && Ids.Contains(model)) return model;
                 throw new ArgumentException("模型 " + baseFamily + " 支持多个思考强度档位，请让用户明确选择档位后再调用。");
             }
 
@@ -183,7 +315,7 @@ namespace AgyCodexBridge
                 return targetId;
             }
 
-            var family = Array.FindAll(AgyEfforts, e => Ids.Contains(baseFamily + "-" + e));
+            var family = Array.FindAll(AgyEfforts, delegate(string e) { return Ids.Contains(baseFamily + "-" + e); });
             if (family.Length > 0)
                 throw new ArgumentException(baseFamily + " 的已列出档位为 " + string.Join(", ", family) + "（来源 " + source + "）。");
 
@@ -203,17 +335,47 @@ namespace AgyCodexBridge
             }
         }
 
-        public static ModelCatalog ReadAgy()
+        public static ModelCatalog ReadAgy(bool forceRefresh = false)
         {
             var catalog = new ModelCatalog();
-            string path = Path.Combine(BinaryLocator.BridgeRootDir, "cache", "agy-models-cache.json");
+            string path = Path.Combine(BinaryLocator.CacheDir, "agy-models-cache.json");
+            int ttlSeconds = GetCacheTtlSeconds();
+
+            // 1. 若未强制刷新且缓存处于 TTL 有效期内，直接毫秒级命中返回
+            if (!forceRefresh && ttlSeconds > 0 && File.Exists(path))
+            {
+                try
+                {
+                    DateTime mtimeUtc = File.GetLastWriteTimeUtc(path);
+                    double ageSec = (DateTime.UtcNow - mtimeUtc).TotalSeconds;
+                    if (ageSec >= -5 && ageSec <= ttlSeconds)
+                    {
+                        catalog.ReadCache(path, true);
+                        if (catalog.Ids.Count > 0)
+                        {
+                            catalog.source = "cache_fresh";
+                            catalog.cacheAgeSeconds = Math.Max(0.0, ageSec);
+                            UpdateStats(1, 0, 0, 0);
+                            return catalog;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 2. 缓存过期、不存在或显式强制刷新 -> 调用 agy models 实时探测
             string binary = BinaryLocator.ResolveAgyBinary();
             try
             {
                 if (binary == null) throw new IOException("未找到 Antigravity CLI");
-                var start = new ProcessStartInfo(binary, "models") {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
-                    RedirectStandardError = true, RedirectStandardInput = true, StandardOutputEncoding = Encoding.UTF8
+                var start = new ProcessStartInfo(binary, "models")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    RedirectStandardInput = true,
+                    StandardOutputEncoding = Encoding.UTF8
                 };
                 BinaryLocator.EnsureStandardUserEnv(start);
                 using (var process = Process.Start(start))
@@ -237,11 +399,23 @@ namespace AgyCodexBridge
                 if (catalog.Ids.Count == 0) throw new IOException("CLI 未返回模型");
                 catalog.source = "live";
                 catalog.observed = DateTime.UtcNow;
+                catalog.cacheAgeSeconds = 0.0;
+                UpdateStats(0, 1, 0, 0);
             }
             catch (Exception ex)
             {
                 catalog.note = ex.Message;
                 catalog.ReadCache(path, true);
+                if (catalog.Ids.Count > 0)
+                {
+                    catalog.source = "cache_stale";
+                    try { catalog.cacheAgeSeconds = Math.Max(0.0, (DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalSeconds); } catch { }
+                    UpdateStats(0, 1, 0, 1);
+                }
+                else
+                {
+                    UpdateStats(0, 1, 0, 0);
+                }
                 return catalog;
             }
 
@@ -249,12 +423,18 @@ namespace AgyCodexBridge
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
-                File.WriteAllText(temp, catalog.models.ToJson(), new UTF8Encoding(false));
+                File.WriteAllText(temp, catalog.models.ToJson(), Utf8NoBom);
                 if (File.Exists(path)) File.Replace(temp, path, null);
                 else File.Move(temp, path);
             }
-            catch (Exception) { catalog.note = "当前清单来自实时查询，缓存未更新。"; }
-            finally { try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+            catch (Exception)
+            {
+                catalog.note = "当前清单来自实时查询，缓存未更新。";
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
             return catalog;
         }
 
@@ -272,8 +452,16 @@ namespace AgyCodexBridge
         {
             try
             {
+                if (!File.Exists(path)) return;
+                string raw;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var sr = new StreamReader(fs, Encoding.UTF8))
+                {
+                    raw = sr.ReadToEnd();
+                }
+
                 JsonNode root;
-                if (!File.Exists(path) || !JsonNode.TryParse(File.ReadAllText(path, Encoding.UTF8), out root)) return;
+                if (!JsonNode.TryParse(raw, out root)) return;
                 JsonNode array = agy ? root : root["models"];
                 if (array == null || array.Kind != JsonKind.Array) return;
                 foreach (var item in array.AsArray())

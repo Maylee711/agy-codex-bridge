@@ -1,6 +1,6 @@
 interface:
-  display_name: "Antigravity 通用桥接"
-  short_description: "按需调用 Gemini/Claude 直接完成任务或分析，自由选模型与思考强度"
+  display_name: "Antigravity 通用桥接 (v3.3.1)"
+  short_description: "Bridge v3.3.1 双向协作，支持隔离写入、项目授权、审批恢复与异步任务"
   icon_small: "./assets/logo.svg"
   icon_large: "./assets/logo.svg"
   brand_color: "#38BDF8"
