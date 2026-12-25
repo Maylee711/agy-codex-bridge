@@ -1,4 +1,4 @@
-using System; using System.Text; using System.Collections.Generic; using System.Globalization; namespace AgyCodexBridge { public enum BackendKind { Agy, Codex } internal static partial class Bridge {        private static string TryComputeAgyCacheHitRate(JsonNode root)
+using System; using System.Text; using System.Collections.Generic; using System.Globalization; namespace AgyCodexBridge { public enum BackendKind { Agy, Codex, Dsh } internal static partial class Bridge {        private static string TryComputeAgyCacheHitRate(JsonNode root)
         {
             if (root == null || root.Kind != JsonKind.Object) return null;
             string[] containerKeys = new[] { "usage", "usageMetadata", "usage_metadata", "token_usage", "metrics" };
@@ -18,12 +18,12 @@ using System; using System.Text; using System.Collections.Generic; using System.
         {
             if (u == null || u.Kind != JsonKind.Object) return null;
 
-            // Anthropic 风格：input_tokens 为未命中部分，总输入 = input_tokens + cache_read_input_tokens + cache_creation_input_tokens
-            if (u.Has("cache_read_input_tokens"))
+            // Anthropic / DeepSeek Harness 风格：input_tokens (inputTokens) 为未命中部分，总输入 = uncached + cache_read + cache_write
+            if (u.Has("cache_read_input_tokens") || u.Has("cacheReadTokens"))
             {
-                double cacheRead = u["cache_read_input_tokens"].AsDouble(-1);
-                double uncached = u.Has("input_tokens") ? u["input_tokens"].AsDouble(0) : 0;
-                double cacheCreate = u.Has("cache_creation_input_tokens") ? u["cache_creation_input_tokens"].AsDouble(0) : 0;
+                double cacheRead = u.Has("cache_read_input_tokens") ? u["cache_read_input_tokens"].AsDouble(-1) : u["cacheReadTokens"].AsDouble(-1);
+                double uncached = u.Has("input_tokens") ? u["input_tokens"].AsDouble(0) : (u.Has("inputTokens") ? u["inputTokens"].AsDouble(0) : 0);
+                double cacheCreate = u.Has("cache_creation_input_tokens") ? u["cache_creation_input_tokens"].AsDouble(0) : (u.Has("cacheWriteTokens") ? u["cacheWriteTokens"].AsDouble(0) : 0);
                 double total = uncached + Math.Max(0, cacheRead) + Math.Max(0, cacheCreate);
                 if (cacheRead >= 0 && total > 0)
                 {
@@ -33,7 +33,7 @@ using System; using System.Text; using System.Collections.Generic; using System.
 
             // OpenAI / Gemini 风格：input_tokens / promptTokenCount 已包含 cached_input_tokens / cachedContentTokenCount
             double input = -1;
-            string[] inputKeys = new[] { "input_tokens", "promptTokenCount", "prompt_token_count", "prompt_tokens" };
+            string[] inputKeys = new[] { "input_tokens", "inputTokens", "promptTokenCount", "prompt_token_count", "prompt_tokens" };
             for (int i = 0; i < inputKeys.Length; i++)
             {
                 if (u.Has(inputKeys[i]))

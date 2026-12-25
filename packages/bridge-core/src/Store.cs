@@ -17,7 +17,7 @@ using J = AgyCodexBridge.JsonNode;
 namespace AgyCodexBridge {
 internal static partial class Bridge {
 
-    public const string Version="3.3.1";
+    public const string Version="3.4.1";
     static readonly UTF8Encoding Utf=new UTF8Encoding(false);
     internal static readonly string BaseDir=Path.GetFullPath(
         string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BRIDGE_V3_BASE"))
@@ -33,6 +33,14 @@ internal static partial class Bridge {
         return File.Exists(file)?J.Parse(File.ReadAllText(file,Utf)):J.Obj();
     }
     internal static int Setting(string name,int value){int v=Settings.GetInt(name,value);return v<=0?value:v;}
+    internal static int SettingNonNegative(string name,int value){
+        if(Settings==null||!Settings.Has(name))return value;
+        int v=Settings.GetInt(name,value);
+        return v<0?value:v;
+    }
+    internal static JsonNode SettingNode(string name){return Settings!=null&&Settings.Has(name)?Settings[name]:null;}
+    internal static string SettingString(string name,string fallback=""){return Settings.GetString(name,fallback).Trim();}
+    internal static string ComputeFileSha256(string path){return Digest(path);}
     static string Now(){return DateTime.UtcNow.ToString("o");}
     static string ID(){return Guid.NewGuid().ToString("N");}
     static double Age(string stamp){
@@ -49,14 +57,31 @@ internal static partial class Bridge {
     }
     static J Err(string code,string message){return J.Obj().Set("success",false).Set("error",code).Set("message",Cut(Clean(message),1200));}
     static void Check(bool ok,string msg){if(!ok)throw new InvalidOperationException(msg);}
-    static string PathFor(J job,string name){return Path.Combine(Home,"jobs",job.S("job_id"),name);}
+    static string PathFor(J job,string name){
+        if(PreMutationExitGuard&&GuardedMutationTargetJob!=null){
+            lock(Gate)AssertWorkspaceExitVerified(GuardedMutationWorkspaceRoot,GuardedMutationTargetJob);
+        }
+        return Path.Combine(Home,"jobs",job.S("job_id"),name);
+    }
     static void Atomic(string path,string value){
+        bool isPreCommitGate=false;
+        if(GuardedMutationTargetJob!=null){
+            string leaf=Path.GetFileName(path);
+            isPreCommitGate=(string.Equals(leaf,"journal.json",StringComparison.OrdinalIgnoreCase)&&!File.Exists(path))||
+                            string.Equals(leaf,"recovery-review.json",StringComparison.OrdinalIgnoreCase);
+            if(isPreCommitGate)lock(Gate)AssertWorkspaceExitVerified(GuardedMutationWorkspaceRoot,GuardedMutationTargetJob);
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         var tmp=path+"."+ID()+".temp";
-        using(var f=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
-            var b=Utf.GetBytes(value);f.Write(b,0,b.Length);f.Flush(true);
+        try{
+            using(var f=new FileStream(tmp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                var b=Utf.GetBytes(value);f.Write(b,0,b.Length);f.Flush(true);
+            }
+            if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
+            if(isPreCommitGate)PreMutationExitGuard=false;
+        }finally{
+            if(File.Exists(tmp)){try{File.Delete(tmp);}catch{}}
         }
-        if(File.Exists(path))File.Replace(tmp,path,null);else File.Move(tmp,path);
     }
     static string Read(string path){return File.Exists(path)?File.ReadAllText(path,Utf):"";}
     static string Q(string value){return "'"+(value??"").Replace("'","''").Replace("\0","")+"'";}
@@ -98,9 +123,8 @@ internal static partial class Bridge {
     }
     static void Open(){
         if(Production){
-            PrivateDirectory(BaseDir);
-            PrivateDirectory(Path.Combine(BaseDir,"config"));
-            Check(Same(BinaryLocator.ResolveRealPath(BaseDir),BaseDir),"BRIDGE_DATA_NOT_MOUNTED");
+            Check(Directory.Exists(BaseDir)&&Same(BinaryLocator.ResolveRealPath(BaseDir),BaseDir)&&File.Exists(Path.Combine(BaseDir,"config","settings.json")),"BRIDGE_DATA_NOT_MOUNTED");
+            Check(File.Exists(Path.Combine(Home,"bridge.sqlite3")),"BRIDGE_STORE_MISSING");
         }
         PrivateDirectory(Home);
         Check(Same(BinaryLocator.ResolveRealPath(Home),Home),"INVALID_DATA_DIRECTORY");
@@ -131,7 +155,24 @@ internal static partial class Bridge {
         var indexSql=new StringBuilder();
         foreach(string row in Sql("SELECT body FROM jobs ORDER BY ord")){
             var job=J.Parse(row);IndexJob(job);
-            if(Active(job) && job.S("status")!="queued"){
+            string jobDir=Path.Combine(Home,"jobs",job.S("job_id"));
+            if(!job.GetBool("exit_unverified")&&Directory.Exists(jobDir)){
+                try{
+                    Check((File.GetAttributes(jobDir)&FileAttributes.ReparsePoint)==0,"ReparsePoint in job directory");
+                    foreach(var f in Directory.GetFiles(jobDir,"dsh-overlay-*")){
+                        File.SetAttributes(f,FileAttributes.Normal);File.Delete(f);
+                    }
+                    foreach(var d in Directory.GetDirectories(jobDir,"dsh-temp-*")){
+                        CleanCopy(d);
+                    }
+                }catch(Exception ex){HealthError="Startup cleanup warning: "+Cut(Clean(ex.Message),160);}
+            }
+            if(job.GetBool("exit_unverified")){
+                if(job.S("status")!="interrupted"||job.GetBool("cancelled")){
+                    job.Set("status","interrupted").Set("phase","interrupted").Set("cancelled",false).Set("message","PROCESS_EXIT_UNVERIFIED");
+                    Save(job);
+                }
+            }else if(Active(job) && job.S("status")!="queued"){
                 if(job.S("mode")=="read-only" && job.S("phase")!="stopping" && job.GetInt("restart_count")<1)
                     job.Set("status","queued").Set("restart_count",1);
                 else job.Set("status","interrupted").Set("message","Service restarted. Inspect checkpoint before resuming.");
@@ -140,11 +181,14 @@ internal static partial class Bridge {
             indexSql.Append(IndexSql(job));
         }
         if(indexSql.Length>0)Tx(indexSql.ToString());
-        foreach(var job in Jobs){Recover(job);ReconcileDelivery(job);ReconcilePartial(job);}
-        foreach(var job in Jobs.Where(x=>x.S("last_undo_utc")!=""))InvalidateDelivery(job);
+        foreach(var job in Jobs){
+            if(job.GetBool("exit_unverified")||Jobs.Any(x=>x.GetBool("exit_unverified")&&x.S("mode")=="write"&&Overlap(x.S("root"),job.S("root"))))continue;
+            Recover(job);ReconcileDelivery(job);ReconcilePartial(job);
+        }
+        foreach(var job in Jobs.Where(x=>x.S("last_undo_utc")!=""&&!x.GetBool("exit_unverified")&&!Jobs.Any(y=>y.GetBool("exit_unverified")&&y.S("mode")=="write"&&Overlap(y.S("root"),x.S("root")))))InvalidateDelivery(job);
         RecoverMeter();
         RestoreProjects();
-        foreach(var job in Jobs.Where(j=>j.S("status")=="queued").OrderBy(j=>j.S("queue_seq")).ToList())Enqueue(job);
+        foreach(var job in Jobs.Where(j=>j.S("status")=="queued"&&!j.GetBool("exit_unverified")).OrderBy(j=>j.S("queue_seq")).ToList())Enqueue(job);
     }
     static readonly Dictionary<string,J> ByJob=new Dictionary<string,J>();
     static readonly Dictionary<string,J> ByRequest=new Dictionary<string,J>();
@@ -175,6 +219,8 @@ internal static partial class Bridge {
     }
     static void State(J j,string state,string message){
         lock(Gate){
+            if(GuardedMutationTargetJob!=null)AssertWorkspaceExitVerified(GuardedMutationWorkspaceRoot,GuardedMutationTargetJob);
+            if(j.GetBool("exit_unverified")&&state!="interrupted"&&state!="background")throw new InvalidOperationException("PROCESS_EXIT_UNVERIFIED");
             bool alert=(!IsActiveState(state)||state=="background");
             if(state=="completed"&&j.GetBool("delivery_pending"))j.Set("delivery_pending",false);
             if(j.S("status")=="cancelled"&&state!="cancelled")throw new InvalidOperationException("CANCELLED_IS_FINAL");
@@ -183,20 +229,13 @@ internal static partial class Bridge {
             if(state=="cancelled")j.Set("cancelled",true).Set("pending_merge",false);
             if(alert && state!="background")j.Set("finished_at_utc",Now());
             Tx(SaveSql(j)+EventSql(j,state,message,alert));
+            if(GuardedMutationTargetJob==j)PreMutationExitGuard=false;
             if(alert && Settings.GetBool("notifications",true))Notice(j.S("job_id"),state);
             Monitor.PulseAll(Gate);
         }
     }
     static void Notice(string id,string state){
-        ThreadPool.QueueUserWorkItem(delegate{
-            try{
-                string script=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"notify.ps1");
-                if(!File.Exists(script))return;
-                var psi=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),"-NoProfile -NonInteractive -WindowStyle Hidden -File "+QuoteWindowsArg(script)+" "+id.Substring(0,8)+" "+state);
-                psi.UseShellExecute=false;psi.CreateNoWindow=true;
-                using(var p=Process.Start(psi)){if(!p.WaitForExit(8000))p.Kill();}
-            }catch{}
-        });
+        // v3.4.1: Windows desktop toast/balloon notifications removed to avoid interrupting user workflow.
     }
     static long UsageBytes(DirectoryInfo dir){
         long n=0;
@@ -208,11 +247,11 @@ internal static partial class Bridge {
         return n;
     }
     static long Free(){return new DriveInfo(Path.GetPathRoot(Home)).AvailableFreeSpace;}
-    static long Reserve(){return (long)Setting("reserve_mb",Production?2048:64)*1048576;}
+    static long Reserve(){return (long)Setting("reserve_mb",Production?30720:64)*1048576;}
     static long Budget(){
-        if(!Production||!Settings.GetBool("dynamic_storage",true))return (long)Setting("storage_mb",4096)*1048576;
+        if(!Production||!Settings.GetBool("dynamic_storage",true))return (long)Setting("storage_mb",20480)*1048576;
         const long gib=1073741824L;
-        return Math.Max(4*gib,Math.Min(50*gib,Math.Max(0,Free()-Reserve())/5));
+        return Math.Max(10*gib,Math.Min(50*gib,Math.Max(0,Free()-Reserve())/5));
     }
     static void Capacity(long needed){
         if(Free()<needed+Reserve()||Production&&Interlocked.Read(ref LastStorage)+needed>Budget())Prune();
@@ -233,11 +272,11 @@ internal static partial class Bridge {
             var unread=new HashSet<string>(Sql("SELECT DISTINCT id FROM events WHERE unread=1;"));
             foreach(var j in Jobs.ToArray()){
                 bool expired=j.S("status")=="cancelled"&&Age(j.S("finished_at_utc"))>Setting("candidate_days",14)*86400.0;
-                if(expired&&!j.GetBool("pinned")&&!j.GetBool("recovery_required")&&!File.Exists(PathFor(j,"journal.json"))){
+                if(expired&&!j.GetBool("exit_unverified")&&!j.GetBool("pinned")&&!j.GetBool("recovery_required")&&!File.Exists(PathFor(j,"journal.json"))){
                     foreach(string part in new[]{"copy","scratch","group"})CleanCopy(PathFor(j,part));
                     if(j.GetBool("has_unmerged"))Save(j.Set("has_unmerged",false).Set("expired_candidate",true));
                 }
-                if(ProjectProtected(j)||Active(j)||j.GetBool("recovery_required")||File.Exists(PathFor(j,"journal.json"))||unread.Contains(j.S("job_id"))||j.GetBool("pinned")||j.GetBool("has_unmerged")||!new[]{"completed","failed","cancelled","timed_out"}.Contains(j.S("status")))continue;
+                if(j.GetBool("exit_unverified")||ProjectProtected(j)||Active(j)||j.GetBool("recovery_required")||File.Exists(PathFor(j,"journal.json"))||unread.Contains(j.S("job_id"))||j.GetBool("pinned")||j.GetBool("has_unmerged")||!new[]{"completed","failed","cancelled","timed_out"}.Contains(j.S("status")))continue;
                 double days=Age(j.S("finished_at_utc"))/86400;
                 if(days>=Setting("backup_days",30)||!Production&&size>budget&&days>=2){
                     string obj=PathFor(j,"objects");

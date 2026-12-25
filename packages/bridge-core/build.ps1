@@ -23,7 +23,7 @@ $sources = Get-ChildItem -Path $srcDir -Filter "*.cs" | Sort-Object Name | ForEa
 # 清理上一次遗留的已退出备份文件；若当前 exe 正在被 MCP 宿主占用，使用 Windows 原地重命名实现不断连热更新
 Remove-Item -Force $oldExe -ErrorAction SilentlyContinue
 
-Write-Host "[Build] 正在编译 agy-codex-bridge.exe (v3.3.1) ..."
+Write-Host "[Build] 正在编译 agy-codex-bridge.exe (v3.4.1) ..."
 $flags = @(
     '/nologo',
     '/target:exe',
@@ -41,14 +41,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $ver = (& $tmpExe version)
-if ($ver -notmatch '3\.3\.1') {
+if ($ver -notmatch '3\.4\.1') {
     Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
     throw "编译产物的版本号校验失败: $ver"
 }
 
 if (Test-Path $outExe) {
     try {
-        [System.IO.File]::Replace($tmpExe, $outExe, $null)
+        [System.IO.File]::Replace($tmpExe, $outExe, [NullString]::Value)
     } catch {
         try {
             Move-Item -Force -Path $outExe -Destination $oldExe -ErrorAction Stop
@@ -64,10 +64,10 @@ if (Test-Path $outExe) {
     Move-Item -Force -Path $tmpExe -Destination $outExe -ErrorAction Stop
 }
 
-# 复制辅助脚本与示例配置到输出目录
-$notifySrc = Join-Path $root "notify.ps1"
-if (Test-Path $notifySrc) {
-    Copy-Item -Force $notifySrc (Join-Path $binDir "notify.ps1")
+# 移除旧版遗留桌面通知脚本并复制示例配置到输出目录
+$oldNotify = Join-Path $binDir "notify.ps1"
+if (Test-Path $oldNotify) {
+    Remove-Item -Force $oldNotify -ErrorAction SilentlyContinue
 }
 $settingsSrc = Join-Path $root "settings.example.json"
 if (Test-Path $settingsSrc) {

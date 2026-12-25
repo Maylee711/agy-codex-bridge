@@ -1,13 +1,13 @@
-# `codex-skill` (v3.3.1) — Codex 侧技能与规则包
+# `codex-skill` (v3.4.1) — Codex 侧技能与规则包
 
-本包用于在 **OpenAI Codex（桌面端 / CLI / IDE 扩展）** 中接入 `agy-codex-bridge` v3.3.1，让你在 Codex 对话里直接调用本机 Google Antigravity（Gemini / Claude / Orchestrator）完成任务、只读分析或跨模型项目协作。
+本包用于在 **OpenAI Codex（桌面端 / CLI / IDE 扩展）** 中接入 `agy-codex-bridge` v3.4.1，让你在 Codex 对话里按四大铁律精准调用本机 **Google Antigravity（Gemini / Claude / Orchestrator）** 或 **DeepSeek Harness** 完成只读审核、开发实现或三端项目协作。
 
 ## 包含内容
 
-- `SKILL.md`：Codex 技能文档（`$agy-bridge`，包含 v3.3.1 完整规则与工具速查）
+- `SKILL.md`：Codex 技能文档（`$agy-bridge`，包含 v3.4.1 四大铁律、完整规则与工具速查）
 - `agents/openai.yaml`：Codex 桌面端技能展示元数据（名称、简介、图标、默认提示词）
 - `assets/logo.svg`：技能图标
-- `templates/AGENTS.bridge.md`：写入 Codex `AGENTS.md` 的 Bridge v3.3.1 规则片段
+- `templates/AGENTS.bridge.md`：写入 Codex `AGENTS.md` 的 Bridge v3.4.1 规则片段
 - `templates/config.mcp.toml`：写入 Codex `config.toml` 的 `[mcp_servers.agy_codex_bridge]` 片段
 
 ## 安装方式

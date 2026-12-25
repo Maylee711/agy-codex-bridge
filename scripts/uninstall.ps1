@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("All", "Core", "Antigravity", "Codex")]
+    [ValidateSet("All", "Core", "Antigravity", "Codex", "DSH")]
     [string]$Target = "All",
 
     [string]$InstallDir = ""
@@ -65,6 +65,41 @@ function Uninstall-Codex {
     }
 }
 
+function Uninstall-Dsh {
+    $dshHome = if (-not [string]::IsNullOrWhiteSpace($env:DSH_HOME)) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE ".dsh" }
+    $destSkill = Join-Path $dshHome "skills\ai-bridge"
+    if (Test-Path $destSkill) {
+        Remove-Item -Recurse -Force $destSkill
+        Write-Host "[Uninstall] 已移除 DeepSeek Harness 技能目录: $destSkill"
+    }
+
+    $patchPath = Join-Path $dshHome "profiles\desktop\cordis.patch.yml"
+    if (Test-Path $patchPath) {
+        $content = Read-Utf8 $patchPath
+        $pat = '(?ms)\r?\n?^# BEGIN AI-BRIDGE MCP(?: \(PAD\))?\r?\n.*?^# END AI-BRIDGE MCP\r?\n?'
+        if ([regex]::IsMatch($content, $pat)) {
+            Copy-Item -Force $patchPath "$patchPath.uninstall.bak"
+            $updated = [regex]::Replace($content, $pat, "").TrimEnd()
+            if ([string]::IsNullOrEmpty($updated)) { Remove-Item -Force $patchPath }
+            else { Write-Utf8NoBom $patchPath ($updated + "`r`n") }
+            Write-Host "[Uninstall] 已从 cordis.patch.yml 移除 AI-BRIDGE MCP 区块"
+        }
+    }
+
+    $agentsPath = Join-Path $dshHome "AGENTS.md"
+    if (Test-Path $agentsPath) {
+        $content = Read-Utf8 $agentsPath
+        $pat = '(?s)\r?\n?<!-- BEGIN AI-BRIDGE RULES -->.*?<!-- END AI-BRIDGE RULES -->\r?\n?'
+        if ([regex]::IsMatch($content, $pat)) {
+            Copy-Item -Force $agentsPath "$agentsPath.uninstall.bak"
+            $updated = [regex]::Replace($content, $pat, "").Trim()
+            if ([string]::IsNullOrEmpty($updated)) { Remove-Item -Force $agentsPath }
+            else { Write-Utf8NoBom $agentsPath ($updated + "`r`n") }
+            Write-Host "[Uninstall] 已从 DSH AGENTS.md 移除桥接规则块"
+        }
+    }
+}
+
 function Uninstall-Core {
     $exePath = Join-Path $InstallDir "bin\agy-codex-bridge.exe"
     if (Test-Path $exePath) {
@@ -84,10 +119,12 @@ switch ($Target) {
     "All" {
         Uninstall-Antigravity
         Uninstall-Codex
+        Uninstall-Dsh
         Uninstall-Core
     }
     "Antigravity" { Uninstall-Antigravity }
     "Codex" { Uninstall-Codex }
+    "DSH" { Uninstall-Dsh }
     "Core" { Uninstall-Core }
 }
 

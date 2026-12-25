@@ -1,13 +1,13 @@
-# `antigravity-plugin` (v3.3.1) — Antigravity 侧桥接插件包
+# `antigravity-plugin` (v3.4.1) — Antigravity 侧桥接插件包
 
-本包用于将 `agy-codex-bridge` v3.3.1 以原生插件形式安装到 **Google Antigravity**（`%USERPROFILE%\.gemini\config\plugins\agy-codex-bridge`），让你在 Antigravity 对话中随时按需调用 OpenAI Codex 或开展多步骤双端项目协作。
+本包用于将 `agy-codex-bridge` v3.4.1 以原生插件形式安装到 **Google Antigravity**（`%USERPROFILE%\.gemini\config\plugins\agy-codex-bridge`），让你在 Antigravity 对话中按四大铁律精准调用 **OpenAI Codex** 或 **DeepSeek Harness** 完成只读审核、实现任务或三端项目协作。
 
 ## 包含内容
 
-- `plugin.json`：Antigravity 插件元数据（v3.3.1）与快捷推荐提示词
+- `plugin.json`：Antigravity 插件元数据（v3.4.1）与快捷推荐提示词
 - `mcp_config.template.json`：MCP Server 配置模板（安装时自动渲染为 `mcp_config.json`）
-- `rules/AGENTS.md`：Antigravity 侧 Bridge v3.3.1 规则（含模型选择、隔离写入、审批、冲突处理与项目协作）
-- `skills/codex-bridge/SKILL.md`：Codex 跨端调用技能文档
+- `rules/AGENTS.md`：Antigravity 侧 Bridge v3.4.1 四大铁律与完整协作规则
+- `skills/codex-bridge/SKILL.md`：Codex / DeepSeek 跨端调用技能文档
 - `assets/logo.svg`：插件图标
 
 ## 安装方式

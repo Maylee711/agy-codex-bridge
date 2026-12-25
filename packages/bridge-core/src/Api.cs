@@ -71,17 +71,32 @@ internal static partial class Bridge {
     }
     static readonly object CatalogLock=new object();
     static J catalog;
+    static J codexHiddenCatalog=J.Arr();
+    static string catalogStamp="";
     static DateTime fetched=DateTime.MinValue;
     static int hits,misses;
     static J Catalog(bool refresh){
+        J hiddenOut;
+        return Catalog(refresh,out hiddenOut);
+    }
+    static J Catalog(bool refresh,out J hiddenCodex){
         lock(CatalogLock){
-            if(refresh||catalog==null||(DateTime.UtcNow-fetched).TotalSeconds>Setting("catalog_ttl_seconds",600)){
+            string curStamp=ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp();
+            if(refresh||catalog==null||catalogStamp!=curStamp||(DateTime.UtcNow-fetched).TotalSeconds>Setting("catalog_ttl_seconds",600)){
                 misses++;
-                catalog=BinaryLocator.BuildDoctorReport(refresh);fetched=DateTime.UtcNow;
+                J nextHidden;
+                catalog=BinaryLocator.BuildDoctorReport(refresh,out nextHidden);
+                codexHiddenCatalog=nextHidden??J.Arr();
+                fetched=DateTime.UtcNow;catalogStamp=curStamp;
                 Sql("INSERT OR REPLACE INTO catalog VALUES('active',"+Q(Now())+","+Q(catalog.ToJson())+");");
             }else hits++;
+            hiddenCodex=J.Parse(codexHiddenCatalog.ToJson());
             return J.Parse(catalog.ToJson()).Set("memory_hits",hits).Set("memory_misses",misses);
         }
+    }
+    static string FormatEffortList(J m){
+        if(m==null||!m.Has("supported_efforts"))return "[]";
+        return "["+string.Join(", ",m["supported_efforts"].AsArray().Select(e=>e.AsString()))+"]";
     }
     static J Agent(J a){
         string id=a.S("model").Trim().ToLowerInvariant(),effort=a.S("effort").Trim().ToLowerInvariant();
@@ -89,38 +104,76 @@ internal static partial class Bridge {
         int at=id.LastIndexOf('@');
         if(at>=0){Check(effort==""||id.Substring(at+1)==effort,"EFFORT_CONFLICT");effort=id.Substring(at+1);id=id.Substring(0,at);}
 #if TESTBRIDGE
-        if((id=="test-codex"||id=="test-agy")&&effort=="low")return J.Obj().Set("backend",id.Substring(5)).Set("model",id).Set("effort",effort);
+        if((id=="test-codex"||id=="test-agy"||id=="test-dsh")&&effort=="low")return J.Obj().Set("backend",id.Substring(5)).Set("model",id).Set("effort",effort);
 #endif
-        bool onlyCodex=id.StartsWith("codex:")||id.StartsWith("gpt-")||id.StartsWith("codex-");
+        bool onlyCodex=id.StartsWith("codex:");
         bool onlyAgy=id.StartsWith("agy:");
-        id=Regex.Replace(id,"^(codex|agy):","");
-        J codex=null;
-        if(!onlyAgy){
-            lock(CatalogLock){
-                if(catalog!=null&&(DateTime.UtcNow-fetched).TotalSeconds<=Setting("catalog_ttl_seconds",600))codex=catalog["codex"];
-                else codex=ModelCatalog.ReadCodex().Report(BinaryLocator.ResolveCodexBinary());
-            }
-            if(codex["models"].AsArray().Any(x=>x.S("id")==id)){
-                J m=codex["models"].AsArray().First(x=>x.S("id")==id);
-                Check(m.Has("supported_efforts")&&m["supported_efforts"].AsArray().Any(e=>e.AsString()==effort),"MISSING_OR_INVALID_EFFORT");
-                return J.Obj().Set("backend","codex").Set("model",id).Set("effort",effort);
+        bool onlyDsh=id.StartsWith("dsh:")||id.StartsWith("deepseek:");
+        Check(!(onlyCodex&&onlyDsh)&&!(onlyAgy&&onlyDsh)&&!(onlyCodex&&onlyAgy),"UNKNOWN_MODEL");
+        bool explicitPrefix=onlyCodex||onlyAgy||onlyDsh;
+        id=Regex.Replace(id,"^(codex|agy|dsh|deepseek):","");
+        J hiddenCodex;
+        J snap=Catalog(false,out hiddenCodex);
+        var matches=new List<Func<J>>();
+        if(!onlyAgy&&!onlyDsh){
+            J codex=snap["codex"];
+            J m=codex["models"].AsArray().FirstOrDefault(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase));
+            if(m==null&&hiddenCodex!=null)
+                m=hiddenCodex.AsArray().FirstOrDefault(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase));
+            if(m!=null){
+                J codexMatch=m;
+                matches.Add(delegate{
+                    Check(codexMatch.Has("supported_efforts")&&codexMatch["supported_efforts"].AsArray().Any(e=>string.Equals(e.AsString(),effort,StringComparison.OrdinalIgnoreCase)),
+                        "MISSING_OR_INVALID_EFFORT: "+id+" supported_efforts (low->high)="+FormatEffortList(codexMatch));
+                    return J.Obj().Set("backend","codex").Set("model",codexMatch.S("id")).Set("effort",effort);
+                });
             }
         }
-        Check(!onlyCodex,"UNKNOWN_MODEL");
-        J agy=Catalog(false)["agy"];
-        foreach(J m in agy["model_families"].AsArray()){
-            string family=m.S("id");bool fixedTier=!m.GetBool("effort_configurable");
-            if(family!=id){
-                if(fixedTier||!id.StartsWith(family+"-"))continue;
-                string tier=id.Substring(family.Length+1);
-                if(!m["supported_efforts"].AsArray().Any(e=>e.AsString()==tier))continue;
-                Check(effort==""||effort==tier,"EFFORT_CONFLICT");effort=tier;
+        if(!onlyCodex&&!onlyDsh){
+            J agy=snap["agy"];
+            foreach(J m in agy["model_families"].AsArray()){
+                string family=m.S("id");bool fixedTier=!m.GetBool("effort_configurable");
+                string resolvedEffort=effort;
+                if(family!=id){
+                    if(fixedTier||!id.StartsWith(family+"-"))continue;
+                    string tier=id.Substring(family.Length+1);
+                    if(!m["supported_efforts"].AsArray().Any(e=>e.AsString()==tier))continue;
+                    string tierCopy=tier;
+                    J famMatch=m;string famId=family;
+                    matches.Add(delegate{
+                        Check(resolvedEffort==""||resolvedEffort==tierCopy,"EFFORT_CONFLICT");
+                        Check(famMatch["supported_efforts"].AsArray().Any(e=>e.AsString()==tierCopy),
+                            "MISSING_OR_INVALID_EFFORT: "+famId+" supported_efforts (low->high)="+FormatEffortList(famMatch));
+                        return J.Obj().Set("backend","agy").Set("model",famId+"-"+tierCopy).Set("effort",tierCopy);
+                    });
+                    break;
+                }
+                J exactFam=m;string exactId=family;bool exactFixed=fixedTier;
+                matches.Add(delegate{
+                    string eff=exactFixed&&resolvedEffort==""?"default":resolvedEffort;
+                    Check(exactFam["supported_efforts"].AsArray().Any(e=>e.AsString()==eff),
+                        "MISSING_OR_INVALID_EFFORT: "+exactId+" supported_efforts (low->high)="+FormatEffortList(exactFam));
+                    return J.Obj().Set("backend","agy").Set("model",exactFixed?exactId:exactId+"-"+eff).Set("effort",eff);
+                });
+                break;
             }
-            if(fixedTier&&effort=="")effort="default";
-            Check(m["supported_efforts"].AsArray().Any(e=>e.AsString()==effort),"MISSING_OR_INVALID_EFFORT");
-            return J.Obj().Set("backend","agy").Set("model",fixedTier?family:family+"-"+effort).Set("effort",effort);
         }
-        throw new ArgumentException("UNKNOWN_MODEL");
+        if(!onlyCodex&&!onlyAgy){
+            J dsh=snap["dsh"];
+            if(dsh!=null&&dsh.GetBool("installed")&&dsh["models"].AsArray().Any(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase))){
+                J m=dsh["models"].AsArray().First(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase));
+                matches.Add(delegate{
+                    bool fixedDsh=!m.GetBool("effort_configurable",true);
+                    string eff=fixedDsh&&effort==""?"default":effort;
+                    Check(m.Has("supported_efforts")&&m["supported_efforts"].AsArray().Any(e=>string.Equals(e.AsString(),eff,StringComparison.OrdinalIgnoreCase)),
+                        "MISSING_OR_INVALID_EFFORT: "+id+" supported_efforts (low->high)="+FormatEffortList(m));
+                    return J.Obj().Set("backend","dsh").Set("model",m.S("id")).Set("effort",eff);
+                });
+            }
+        }
+        if(matches.Count==0)throw new ArgumentException("UNKNOWN_MODEL");
+        Check(explicitPrefix||matches.Count==1,"AMBIGUOUS_MODEL_BACKEND: specify codex:, agy:, or dsh: prefix");
+        return matches[0]();
     }
     static readonly List<J> Jobs=new List<J>();
     static bool IsActiveState(string s){return new[]{"queued","starting","running","recovering","stopping","validating","merging"}.Contains(s);}
@@ -176,19 +229,63 @@ internal static partial class Bridge {
             (a.Has("task_chain_id")?" AND chain="+Q(a.S("task_chain_id")):"")+
             (a.Has("status")?" AND status="+Q(a.S("status")):"")+")";
     }
+    [ThreadStatic] internal static string GuardedMutationWorkspaceRoot;
+    [ThreadStatic] internal static J GuardedMutationTargetJob;
+    [ThreadStatic] internal static bool PreMutationExitGuard;
+    static void EnsureExitVerifiedForFileAction(J a,bool retireChain){
+        string chainToRetire="",wsRoot="";
+        lock(Gate){
+            var t=Find(a);
+            if(t!=null){
+                wsRoot=t.S("root");
+                if(retireChain&&!Active(t))chainToRetire=t.S("task_chain_id");
+            }
+        }
+        if(chainToRetire!="")Retire(chainToRetire);
+        WaitPendingRetirements(wsRoot,chainToRetire);
+        lock(Gate){
+            var t=Find(a);
+            if(t!=null){
+                AssertWorkspaceExitVerified(t.S("root"),t);
+                GuardedMutationWorkspaceRoot=t.S("root");
+                GuardedMutationTargetJob=t;
+                PreMutationExitGuard=true;
+            }
+        }
+    }
+    static void ClearGuardedMutation(){
+        GuardedMutationWorkspaceRoot=null;
+        GuardedMutationTargetJob=null;
+        PreMutationExitGuard=false;
+    }
     static J Dispatch(string tool,J a){
         string action=a.S("action");
         if(tool=="bridge_project")return ProjectRpc(a);
         if(tool=="bridge_models"||tool=="bridge_list_models")return Catalog(a.GetBool("force_refresh"));
         if(tool=="bridge_submit"||tool=="bridge_start"||tool=="bridge_invoke")return Submit(a,tool);
         if(tool=="bridge_approval"&&(action=="approve"||action=="reject"))return Decide(a);
-        if(tool=="bridge_artifacts"&&(action=="recovery_preview"||action=="close_recovery"))return ReviewRecovery(a);
-        if(tool=="bridge_artifacts"&&new[]{"undo","retry_merge","resolve","keep_current","discard","expand","propose"}.Contains(action))return ManageFiles(a);
+        if(tool=="bridge_artifacts"&&(action=="recovery_preview"||action=="close_recovery")){
+            if(action=="close_recovery"){
+                try{EnsureExitVerifiedForFileAction(a,true);return ReviewRecovery(a);}
+                finally{ClearGuardedMutation();}
+            }
+            return ReviewRecovery(a);
+        }
+        if(tool=="bridge_artifacts"&&new[]{"undo","retry_merge","resolve","keep_current","discard","expand","propose"}.Contains(action)){
+            try{EnsureExitVerifiedForFileAction(a,true);return ManageFiles(a);}
+            finally{ClearGuardedMutation();}
+        }
         if(tool=="bridge_system"&&action=="storage")return StorageReport();
         if(tool=="bridge_system"&&action=="usage")return UsageReport(a);
         if(tool=="bridge_system"&&action=="prune")Prune();
         if(tool=="bridge_system"&&action=="diagnostics")return Diagnostics();
         if(tool=="bridge_system"&&action=="verify_runtime"&&Settings.GetBool("use_configured_windows_sandbox",false))CheckCodexProfile(BinaryLocator.ResolveCodexBinary());
+        if(new[]{"bridge_cancel","bridge_resume"}.Contains(tool)){
+            string preChain="",preRoot="";
+            lock(Gate){var t=Find(a);if(t!=null&&!Active(t)){preChain=t.S("task_chain_id");preRoot=t.S("root");}}
+            if(preChain!="")Retire(preChain);
+            if(preRoot!=""||preChain!="")WaitPendingRetirements(preRoot,preChain);
+        }
         lock(Gate){
             if(new[]{"bridge_cancel","bridge_resume","bridge_status","bridge_artifacts"}.Contains(tool))Check(a.S("job_id")!="","MISSING_JOB_ID");
             if(tool=="bridge_context")Check(a.S("job_id")!=""||a.S("task_chain_id")!="","MISSING_CONTEXT_ID");
@@ -234,7 +331,7 @@ internal static partial class Bridge {
                         Sql("UPDATE events SET unread=0 WHERE "+(seq>0?"seq="+seq:"seq<="+a.GetInt("through_seq"))+Scope(a));
                         return J.Obj().Set("success",true);
                     }
-                    return J.Obj().Set("bridge_version",Version).Set("executable",Exe).Set("use_configured_windows_sandbox",Settings.GetBool("use_configured_windows_sandbox",false)).Set("pid",Process.GetCurrentProcess().Id).Set("home",Home).Set("database",Sql("PRAGMA quick_check").First()).Set("active",Jobs.Count(Active)).Set("jobs",Jobs.Count).Set("login_recovery",loginState).Set("projects",Projects.Count).Set("authorized_projects",Projects.Values.Count(x=>x.GetBool("authorized"))).Set("codex",BinaryLocator.ResolveCodexBinary()).Set("codex_home",BinaryLocator.ResolveCodexHome()).Set("agy",BinaryLocator.ResolveAgyBinary()).Set("unread",Events("",0,10,true));
+                    return J.Obj().Set("bridge_version",Version).Set("executable",Exe).Set("use_configured_windows_sandbox",Settings.GetBool("use_configured_windows_sandbox",false)).Set("max_auto_repair_rounds",SettingNonNegative("max_auto_repair_rounds",2)).Set("notifications_enabled",false).Set("pid",Process.GetCurrentProcess().Id).Set("home",Home).Set("database",Sql("PRAGMA quick_check").First()).Set("active",Jobs.Count(Active)).Set("jobs",Jobs.Count).Set("login_recovery",loginState).Set("projects",Projects.Count).Set("authorized_projects",Projects.Values.Count(x=>x.GetBool("authorized"))).Set("codex",BinaryLocator.ResolveCodexBinary()).Set("codex_home",BinaryLocator.ResolveCodexHome()).Set("agy",BinaryLocator.ResolveAgyBinary()).Set("dsh",BinaryLocator.ResolveDshBinary()).Set("dsh_home",BinaryLocator.ResolveDshHome()).Set("unread",Events("",0,10,true));
                 case "shutdown":Check(!Jobs.Any(Active),"ACTIVE_TASKS");shutdown=true;return J.Obj().Set("success",true);
                 default:throw new InvalidOperationException("Unsupported tool");
             }

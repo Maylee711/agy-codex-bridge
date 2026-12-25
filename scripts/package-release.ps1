@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "v3.3.1"
+    [string]$Version = "v3.4.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,13 +41,12 @@ function New-ZipFromDir([string]$SourceDir, [string]$ZipPath) {
     Write-Host "[Package] 生成分包 -> $ZipPath"
 }
 
-# 2. 分包 1: bridge-core (含预编译 exe + 辅助脚本 + 源码)
+# 2. 分包 1: bridge-core (含预编译 exe + 源码与示例配置)
 $coreStage = Join-Path $stageRoot "core"
 New-Item -ItemType Directory -Force -Path $coreStage | Out-Null
 Copy-Item -Recurse -Force $buildOut (Join-Path $coreStage "bin")
 Copy-Item -Recurse -Force (Join-Path $repoRoot "packages\bridge-core\src") (Join-Path $coreStage "src")
 Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\build.ps1") (Join-Path $coreStage "build.ps1")
-Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\notify.ps1") (Join-Path $coreStage "notify.ps1")
 Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\settings.example.json") (Join-Path $coreStage "settings.example.json")
 Copy-Item -Force (Join-Path $repoRoot "packages\bridge-core\README.md") (Join-Path $coreStage "README.md")
 Copy-Item -Force (Join-Path $repoRoot "LICENSE") (Join-Path $coreStage "LICENSE")
@@ -65,7 +64,13 @@ Copy-Item -Recurse -Force (Join-Path $repoRoot "packages\codex-skill") $codexSta
 Copy-Item -Force (Join-Path $repoRoot "LICENSE") (Join-Path $codexStage "LICENSE")
 New-ZipFromDir $codexStage (Join-Path $distDir "agy-codex-bridge-$Version-codex-skill.zip")
 
-# 5. 分包 4: full all-in-one (含预编译二进制 + 全部分包 + 安装卸载脚本)
+# 5. 分包 4: dsh-integration
+$dshStage = Join-Path $stageRoot "dsh-integration"
+Copy-Item -Recurse -Force (Join-Path $repoRoot "packages\dsh-integration") $dshStage
+Copy-Item -Force (Join-Path $repoRoot "LICENSE") (Join-Path $dshStage "LICENSE")
+New-ZipFromDir $dshStage (Join-Path $distDir "agy-codex-bridge-$Version-dsh-integration.zip")
+
+# 6. 分包 5: full all-in-one (含预编译二进制 + 全部分包 + 安装卸载脚本)
 $fullStage = Join-Path $stageRoot "full"
 New-Item -ItemType Directory -Force -Path (Join-Path $fullStage "scripts") | Out-Null
 Copy-Item -Recurse -Force $buildOut (Join-Path $fullStage "bin")
@@ -80,8 +85,8 @@ New-ZipFromDir $fullStage (Join-Path $distDir "agy-codex-bridge-$Version-full-wi
 Remove-Item -Recurse -Force $stageRoot
 
 $zips = Get-ChildItem -Path $distDir -Filter "*.zip" | Sort-Object Name
-if ($zips.Count -ne 4) {
-    throw "预期生成 4 个分包 ZIP，实际仅生成 $($zips.Count) 个。"
+if ($zips.Count -ne 5) {
+    throw "预期生成 5 个分包 ZIP，实际仅生成 $($zips.Count) 个。"
 }
 
 $checksumLines = foreach ($z in $zips) {
@@ -92,5 +97,5 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText((Join-Path $distDir "SHA256SUMS.txt"), (($checksumLines -join "`n") + "`n"), $utf8NoBom)
 
 Write-Host ""
-Write-Host "[Done] 全部 4 个 Release 分包生成完成 -> $distDir"
+Write-Host "[Done] 全部 5 个 Release 分包生成完成 -> $distDir"
 Get-ChildItem -Path $distDir | Format-Table Name, Length -AutoSize

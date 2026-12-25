@@ -1,13 +1,13 @@
 {
   "name": "agy-codex-bridge",
-  "displayName": "AGY <-> Codex Bridge",
-  "version": "3.3.1",
-  "description": "Codex 与 Antigravity 双向协作，支持独立常驻服务、项目授权、任务依赖、默认隔离写入、冲突预览与审批恢复。",
+  "displayName": "AGY <-> Codex <-> DSH Bridge",
+  "version": "3.4.1",
+  "description": "Antigravity、OpenAI Codex 与 DeepSeek Harness 三端原生互通协作：原生思考强度低→高精准对齐、两步选型、单轮审核门禁、零后台自修与免打扰调度。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "调用 Codex 帮我直接完成这个模块的实现与自测",
+    "调用 DeepSeek 对这份设计方案做一轮只读审核并交给我报告",
     "后台异步调用 Codex 重构这个目录，先别阻塞我们当前对话",
-    "调用 Codex 只读分析一下这段代码的并发安全性",
-    "刷新并列出当前 Antigravity 与 Codex 桥接可用的所有最新模型及缓存命中率"
+    "刷新并列出当前 Antigravity、Codex 与 DeepSeek 桥接可用的所有最新模型及原生思考强度"
   ]
 }

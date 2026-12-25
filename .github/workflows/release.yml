@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v3.3.1)"
+        description: "Release version tag (e.g. v3.4.1)"
         required: true
-        default: "v3.3.1"
+        default: "v3.4.1"
 
 permissions:
   contents: write
@@ -41,7 +41,8 @@ jobs:
         run: |
           Expand-Archive -Path ".\dist\agy-codex-bridge-${{ steps.ver.outputs.version }}-core-win-x64.zip" -DestinationPath ".\smoke" -Force
           $ver = & .\smoke\bin\agy-codex-bridge.exe version
-          if ($ver -notmatch '3\.3\.1') { throw "Unexpected version: $ver" }
+          if ($ver -notmatch '3\.4\.1') { throw "Unexpected version: $ver" }
+          if (Test-Path .\smoke\bin\notify.ps1) { throw "Deprecated notify.ps1 should not exist in v3.4.1" }
           $tools = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & .\smoke\bin\agy-codex-bridge.exe mcp | ConvertFrom-Json
           if ($tools.result.tools.Count -ne 11) { throw "Expected 11 v3 tools, got $($tools.result.tools.Count)" }
           .\smoke\bin\agy-codex-bridge.exe --help

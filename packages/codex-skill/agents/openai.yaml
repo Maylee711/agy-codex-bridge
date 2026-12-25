@@ -1,10 +1,10 @@
 interface:
-  display_name: "Antigravity 通用桥接 (v3.3.1)"
-  short_description: "Bridge v3.3.1 双向协作，支持隔离写入、项目授权、审批恢复与异步任务"
+  display_name: "三端原生通用桥接 (v3.4.1)"
+  short_description: "Bridge v3.4.1 三端协作（Antigravity / Codex / DeepSeek Harness），原生思考强度精准对齐、单轮审核门禁与免打扰调度"
   icon_small: "./assets/logo.svg"
   icon_large: "./assets/logo.svg"
   brand_color: "#38BDF8"
-  default_prompt: "使用 $agy-bridge 调用 Antigravity 帮我完成当前任务。"
+  default_prompt: "使用 $agy-bridge 调用 Antigravity 或 DeepSeek 帮我完成当前任务。"
 
 policy:
   allow_implicit_invocation: true

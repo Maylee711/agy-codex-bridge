@@ -23,7 +23,7 @@ internal static partial class Bridge {
         public Dictionary<string,string> Before;
         public long Bytes;
     }
-    static readonly HashSet<string> Ignore=new HashSet<string>(new[]{".git",".bridge","node_modules",".vs",".venv","venv","__pycache__",".next",".nuxt","obj","bin","build","target","dist",".cache","coverage",".aws",".ssh",".gnupg",".codex",".gemini",".agents",".env",".npmrc",".netrc",".pypirc",".git-credentials",".gitconfig"},StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> Ignore=new HashSet<string>(new[]{".git",".bridge","node_modules",".vs",".venv","venv","__pycache__",".next",".nuxt","obj","bin","build","target","dist",".cache","coverage",".aws",".ssh",".gnupg",".codex",".gemini",".dsh",".agents",".env",".npmrc",".netrc",".pypirc",".git-credentials",".gitconfig"},StringComparer.OrdinalIgnoreCase);
     static bool Sensitive(string name){
         if(Ignore.Contains(name)||Regex.IsMatch(name,@"(?i)^\.env($|\.)|\.(pem|p12|pfx|key|kdbx|crt|jks)$|^id_(rsa|ed25519|ecdsa|dsa)(\.|$)|^.*service[-_]?account.*\.json$|^\.bridge-"))return true;
         if(Regex.IsMatch(name,@"(?i)\.(tsx?|jsx?|mjs|cjs|css|scss|less|py|rb|go|rs|java|cs|cpp|h|php|vue|svelte|kt|swift|dart|html|sql|md)$"))return false;
@@ -160,7 +160,7 @@ internal static partial class Bridge {
         }
         var psi=new ProcessStartInfo(BinaryLocator.ResolveGitBinary(),BuildArgumentString(new[]{"merge-file","-p","--",current,ancestor,candidate})){
             WorkingDirectory=Path.GetDirectoryName(dest),UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardError=true,RedirectStandardOutput=true};
-        using(var p=Process.Start(psi))using(var output=new FileStream(dest,FileMode.CreateNew,FileAccess.Write)){
+        using(var p=StartProcessLocked(psi))using(var output=new FileStream(dest,FileMode.CreateNew,FileAccess.Write)){
             p.StandardInput.Close();
             var o=p.StandardOutput.BaseStream.CopyToAsync(output);var e=p.StandardError.ReadToEndAsync();
             if(!p.WaitForExit(30000)){p.Kill();throw new TimeoutException("git merge timeout");}
@@ -247,7 +247,10 @@ internal static partial class Bridge {
             }
         }
         if(conflicts.AsArray().Count>0){
-            lock(Gate){j.Set("conflicts",conflicts);Save(j);}
+            lock(Gate){
+                AssertWorkspaceExitVerified(snap.Root,j);
+                j.Set("conflicts",conflicts);Save(j);
+            }
             DeliverIndependent(j,snap,watch,changes,current,after,ops);
             throw new IOException("CONFLICT "+string.Join(", ",conflicts.AsArray().Select(x=>x.S("file"))));
         }
@@ -266,10 +269,17 @@ internal static partial class Bridge {
             lock(Gate)j.Set("pending_merge",true).Set("review_seen",true).Set("reviewed_candidate",candidate);
             return;
         }
+        lock(Gate)AssertWorkspaceExitVerified(snap.Root,j);
         CommitChecked(j,snap,watch,current,after,ops,false);
     }
     static void Collect(J j,Snapshot snap,Stopwatch watch,ref string end,ref string msg){
         if(j.S("mode")=="read-only")return;
+        Retire(j.S("task_chain_id"));
+        WaitPendingRetirements(snap.Root,j.S("task_chain_id"));
+        lock(Gate){
+            if(j.GetBool("exit_unverified"))return;
+            AssertWorkspaceExitVerified(snap.Root,j);
+        }
         while(true){
             long len;
             var excluded=new List<string>();
@@ -324,8 +334,12 @@ internal static partial class Bridge {
                     }
                 }
                 catch(InvalidCandidate e){
-                    lock(Gate)j.Set("validation","failed");
-                    if(j.GetBool("local_merge")||j.GetInt("repair_rounds")>=2)throw new IOException("MAIN_REVIEW_REQUIRED "+e.Message);
+                    lock(Gate){
+                        j.Set("validation","failed");
+                        if(!j.Has("repair_rounds"))j.Set("repair_rounds",0);
+                    }
+                    int maxAutoRepair=SettingNonNegative("max_auto_repair_rounds",2);
+                    if(j.GetBool("local_merge")||j.GetInt("repair_rounds")>=maxAutoRepair)throw new IOException("MAIN_REVIEW_REQUIRED "+e.Message);
                     failure=e.Message;
                 }finally{
                     lock(Gate){Merging.Remove(j.S("job_id"));Monitor.PulseAll(Gate);}
@@ -345,9 +359,20 @@ internal static partial class Bridge {
                     Atomic(PathFor(j,"response.txt"),Clean(r.Text));
                     lock(Gate){
                         if(r.Session!="")j.Set("session_id",r.Session);
-                        if(r.Input>=0)j.Set("input_tokens",j.GetInt("input_tokens")+r.Input);
-                        if(r.Cached>=0)j.Set("cached_tokens",j.GetInt("cached_tokens")+r.Cached);
-                        if(r.Output>=0)j.Set("output_tokens",j.GetInt("output_tokens")+r.Output);
+                        bool wasComplete=!j.GetBool("usage_incomplete")&&j.Has("input_tokens")&&j.Has("output_tokens")&&j.Has("cached_tokens");
+                        bool curComplete=r.Input>=0&&r.Output>=0&&r.Cached>=0;
+                        long nextIn=(long)j.GetInt("input_tokens",0)+Math.Max(0,r.Input);
+                        long nextCached=(long)j.GetInt("cached_tokens",0)+Math.Max(0,r.Cached);
+                        long nextOut=(long)j.GetInt("output_tokens",0)+Math.Max(0,r.Output);
+                        bool overflow=nextIn>int.MaxValue||nextCached>int.MaxValue||nextOut>int.MaxValue;
+                        if(r.Input>=0&&!overflow)j.Set("input_tokens",(int)nextIn);
+                        if(r.Cached>=0&&!overflow)j.Set("cached_tokens",(int)nextCached);
+                        if(r.Output>=0&&!overflow)j.Set("output_tokens",(int)nextOut);
+                        if(!wasComplete||!curComplete||overflow){
+                            j.Set("usage_incomplete",true).Set("cache_hit_rate","unavailable");
+                        }else{
+                            j.Set("cache_hit_rate",nextIn>0?(FormatPercent(nextCached,nextIn)??"unavailable"):"unavailable");
+                        }
                     }
                     if(!r.Ok||r.Approval){end=r.Approval?"waiting_approval":"interrupted";msg=Cut(Clean(r.Error+" "+r.Text),400);}
                     continue;
@@ -375,15 +400,21 @@ internal static partial class Bridge {
         var command=rules[j.S("workspace")].AsArray().Select(v=>v.AsString()).ToArray();
         Check(command.Length>0&&Path.IsPathRooted(command[0])&&File.Exists(command[0]),"Invalid trusted validator");
         string artifacts=PathFor(j,"build-"+ID());
-        try{using(var process=new Managed(command[0],command.Skip(1).ToList(),dir,artifacts)){
-            process.Proc.StandardInput.Close();
-            while(!process.Proc.WaitForExit(100)){
-                CheckStop(j,watch);
-                string output;
-                for(int i=0;i<1024&&process.Lines.TryTake(out output);i++){}
+        try{
+            Managed process=null;
+            try{
+                process=new Managed(command[0],command.Skip(1).ToList(),dir,artifacts);
+                process.CloseInput();
+                while(!process.Proc.WaitForExit(100)){
+                    CheckStop(j,watch);
+                    string output;
+                    for(int i=0;i<1024&&process.Lines.TryTake(out output);i++){}
+                }
+                if(process.Proc.ExitCode!=0)throw new InvalidCandidate("VALIDATION_FAILED exit="+process.Proc.ExitCode);
+            }finally{
+                if(process!=null)DisposeManagedSafely(process,j,true);
             }
-            if(process.Proc.ExitCode!=0)throw new InvalidCandidate("VALIDATION_FAILED exit="+process.Proc.ExitCode);
-        }}finally{try{CleanCopy(artifacts);}catch(Exception e){Event(j,"cleanup",e.Message);}}
+        }finally{try{CleanCopy(artifacts);}catch(Exception e){Event(j,"cleanup",e.Message);}}
     }
 
 }

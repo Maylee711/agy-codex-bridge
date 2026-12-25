@@ -20,6 +20,7 @@
   "process_reuse": true,
   "use_configured_windows_sandbox": false,
   "codex_home": "",
-  "notifications": true,
+  "max_auto_repair_rounds": 0,
+  "notifications": false,
   "validation": {}
 }

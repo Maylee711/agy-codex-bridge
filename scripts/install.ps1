@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("All", "Core", "Antigravity", "Codex")]
+    [ValidateSet("All", "Core", "Antigravity", "Codex", "DSH")]
     [string]$Target = "All",
 
     [string]$InstallDir = "",
@@ -8,7 +8,9 @@
 
     [switch]$SkipCodexConfig,
 
-    [switch]$SkipCodexAgents
+    [switch]$SkipCodexAgents,
+
+    [switch]$SkipDshConfig
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,11 +44,11 @@ function Render-Template([string]$Text) {
 }
 
 function Copy-CoreSupportFiles([string]$SourceBaseDir) {
-    foreach ($f in @("notify.ps1", "settings.example.json")) {
-        $src = Join-Path $SourceBaseDir $f
-        if (Test-Path $src) {
-            Copy-Item -Force $src (Join-Path $binDir $f)
-        }
+    $oldNotify = Join-Path $binDir "notify.ps1"
+    if (Test-Path $oldNotify) { Remove-Item -Force $oldNotify -ErrorAction SilentlyContinue }
+    $src = Join-Path $SourceBaseDir "settings.example.json"
+    if (Test-Path $src) {
+        Copy-Item -Force $src (Join-Path $binDir "settings.example.json")
     }
 }
 
@@ -70,7 +72,7 @@ function Ensure-BridgeDataConfig {
 }
 
 function Install-Core {
-    Write-Host "[1/3] 正在安装核心桥接引擎 (v3.3.1) -> $InstallDir"
+    Write-Host "[1/4] 正在安装核心桥接引擎 (v3.4.1) -> $InstallDir"
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
     $prebuiltExe = Join-Path $repoRoot "bin\agy-codex-bridge.exe"
@@ -112,7 +114,7 @@ function Install-AntigravityPlugin {
     }
 
     $destPlugin = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-codex-bridge"
-    Write-Host "[2/3] 正在安装 Antigravity 插件包 -> $destPlugin"
+    Write-Host "[2/4] 正在安装 Antigravity 插件包 -> $destPlugin"
 
     New-Item -ItemType Directory -Force -Path $destPlugin | Out-Null
     Copy-Item -Recurse -Force (Join-Path $srcPlugin "assets") $destPlugin
@@ -142,7 +144,7 @@ function Install-CodexSkill {
 
     $codexHome = if (-not [string]::IsNullOrWhiteSpace($env:CODEX_HOME)) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
     $destSkill = Join-Path $codexHome "skills\agy-bridge"
-    Write-Host "[3/3] 正在安装 Codex 技能与配置 -> $codexHome"
+    Write-Host "[3/4] 正在安装 Codex 技能与配置 -> $codexHome"
 
     New-Item -ItemType Directory -Force -Path $destSkill | Out-Null
     Copy-Item -Recurse -Force (Join-Path $srcCodex "agents") $destSkill
@@ -184,12 +186,12 @@ function Install-CodexSkill {
             Copy-Item -Force $agentsPath "$agentsPath.bak"
             $existing = Read-Utf8 $agentsPath
             $markerPattern = '(?s)<!-- agy-codex-bridge:start -->.*?<!-- agy-codex-bridge:end -->'
-            $legacyPattern = '(?ms)^# Codex <-> Antigravity 双向通用桥接规则.*?(?=^---|\z)'
+            $legacyPattern = '(?ms)^# Codex <-> Antigravity(?: <-> DeepSeek Harness)? 双向通用桥接规则.*?(?=^---|\z)'
             if ([regex]::IsMatch($existing, $markerPattern)) {
                 $updated = [regex]::Replace($existing, $markerPattern, $wrappedBlock, 1)
             } elseif ([regex]::IsMatch($existing, $legacyPattern)) {
                 $updated = [regex]::Replace($existing, $legacyPattern, ($wrappedBlock + "`r`n`r`n"), 1)
-                Write-Host "      已自动将旧版桥接规则升级为 v3.3.1（保留其余自定义规则）。"
+                Write-Host "      已自动将旧版桥接规则升级为 v3.4.1（保留其余自定义规则）。"
             } else {
                 $sep = if ($existing.EndsWith("`n")) { "`r`n" } else { "`r`n`r`n" }
                 $updated = $existing + $sep + $wrappedBlock + "`r`n"
@@ -204,11 +206,85 @@ function Install-CodexSkill {
     Write-Host "      Codex 侧安装完成（请完全退出并重启 Codex 桌面端生效）。"
 }
 
+function Install-DshIntegration([bool]$OptionalWhenMissing) {
+    $srcDsh = Join-Path $repoRoot "packages\dsh-integration"
+    if (-not (Test-Path $srcDsh)) {
+        if ($OptionalWhenMissing) { return }
+        throw "未找到 DeepSeek Harness 接入包目录: $srcDsh"
+    }
+
+    $dshHome = if (-not [string]::IsNullOrWhiteSpace($env:DSH_HOME)) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE ".dsh" }
+    if ($OptionalWhenMissing -and -not (Test-Path $dshHome)) {
+        Write-Host "[4/4] 未检测到 DeepSeek Harness 目录 ($dshHome)，已跳过 DSH 侧安装（如需安装请设置 DSH_HOME 或使用 -Target DSH）。"
+        return
+    }
+
+    Write-Host "[4/4] 正在安装 DeepSeek Harness 技能与配置 -> $dshHome"
+    $destSkill = Join-Path $dshHome "skills\ai-bridge"
+    New-Item -ItemType Directory -Force -Path $destSkill | Out-Null
+    Write-Utf8NoBom (Join-Path $destSkill "SKILL.md") (Render-Template (Read-Utf8 (Join-Path $srcDsh "SKILL.md")))
+
+    # 增量合并 AGENTS.md
+    $agentsPath = Join-Path $dshHome "AGENTS.md"
+    $rulesBody = (Read-Utf8 (Join-Path $srcDsh "templates\AGENTS.bridge.md")).Trim()
+    $wrappedRules = "<!-- BEGIN AI-BRIDGE RULES -->`r`n$rulesBody`r`n<!-- END AI-BRIDGE RULES -->`r`n"
+    if (Test-Path $agentsPath) {
+        Copy-Item -Force $agentsPath "$agentsPath.bak"
+        $existing = Read-Utf8 $agentsPath
+        $pat = '(?s)<!-- BEGIN AI-BRIDGE RULES -->.*?<!-- END AI-BRIDGE RULES -->\r?\n?'
+        if ([regex]::IsMatch($existing, $pat)) {
+            $updated = [regex]::Replace($existing, $pat, $wrappedRules, 1)
+        } else {
+            $updated = $wrappedRules + "`r`n" + $existing
+        }
+        Write-Utf8NoBom $agentsPath $updated
+    } else {
+        Write-Utf8NoBom $agentsPath $wrappedRules
+    }
+    Write-Host "      已写入规则文件 -> $agentsPath"
+
+    # 增量合并 profiles\desktop\cordis.patch.yml
+    if (-not $SkipDshConfig) {
+        $patchPath = Join-Path $dshHome "profiles\desktop\cordis.patch.yml"
+        $yamlExe = $exePath.Replace("'", "''")
+        $mcpBlock = @(
+            "# BEGIN AI-BRIDGE MCP"
+            "- id: mcp-agy-codex-bridge"
+            "  name: '@deepseek-ai/dsh-mcp-manager/server'"
+            "  config:"
+            "    serverName: agy_codex_bridge"
+            "    transport: stdio"
+            "    command: '$yamlExe'"
+            "    args:"
+            "      - mcp"
+            "# END AI-BRIDGE MCP"
+        ) -join "`r`n"
+        if (Test-Path $patchPath) {
+            Copy-Item -Force $patchPath "$patchPath.bak"
+            $existing = Read-Utf8 $patchPath
+            $pat = '(?ms)^# BEGIN AI-BRIDGE MCP(?: \(PAD\))?\r?\n.*?^# END AI-BRIDGE MCP\r?\n?'
+            if ([regex]::IsMatch($existing, $pat)) {
+                $updated = [regex]::Replace($existing, $pat, ($mcpBlock + "`r`n"), 1)
+            } else {
+                $sep = if ($existing.EndsWith("`n")) { "" } else { "`r`n" }
+                $updated = $existing + $sep + $mcpBlock + "`r`n"
+            }
+            Write-Utf8NoBom $patchPath $updated
+        } else {
+            Write-Utf8NoBom $patchPath ($mcpBlock + "`r`n")
+        }
+        Write-Host "      已写入 DSH MCP 配置 -> $patchPath"
+    }
+
+    Write-Host "      DeepSeek Harness 侧安装完成（请重启 DeepSeek Harness 生效）。"
+}
+
 switch ($Target) {
     "All" {
         Install-Core
         Install-AntigravityPlugin
         Install-CodexSkill
+        Install-DshIntegration $true
     }
     "Core" {
         Install-Core
@@ -220,6 +296,10 @@ switch ($Target) {
     "Codex" {
         if (-not (Test-Path $exePath)) { Install-Core }
         Install-CodexSkill
+    }
+    "DSH" {
+        if (-not (Test-Path $exePath)) { Install-Core }
+        Install-DshIntegration $false
     }
 }
 
