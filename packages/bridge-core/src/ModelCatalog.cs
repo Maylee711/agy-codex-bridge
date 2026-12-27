@@ -579,9 +579,28 @@ namespace AgyCodexBridge
             }
         }
 
-        public static ModelCatalog ReadAgy(bool forceRefresh = false)
+        private static readonly object DiskCacheWriteLock = new object();
+
+        public static ModelCatalog ReadAgy(bool forceRefresh = false, Func<bool> shouldWriteCache = null)
         {
             var catalog = new ModelCatalog();
+#if TESTBRIDGE
+            if (BinaryLocator.IsTestBackendDisabled("agy"))
+            {
+                catalog.source = "unavailable";
+                catalog.note = "未检测到本机安装 Antigravity (agy.exe)";
+                return catalog;
+            }
+#else
+            string binary = BinaryLocator.ResolveAgyBinary();
+            if (string.IsNullOrEmpty(binary))
+            {
+                catalog.source = "unavailable";
+                catalog.note = "未检测到本机安装 Antigravity (agy.exe)";
+                return catalog;
+            }
+            string expectedStamp = CurrentAgyStamp();
+#endif
             string path = Path.Combine(BinaryLocator.CacheDir, "agy-models-cache.json");
             int ttlSeconds = GetCacheTtlSeconds();
 
@@ -594,14 +613,28 @@ namespace AgyCodexBridge
                     double ageSec = (DateTime.UtcNow - mtimeUtc).TotalSeconds;
                     if (ageSec >= -5 && ageSec <= ttlSeconds)
                     {
-                        catalog.ReadCache(path, true);
+#if TESTBRIDGE
+                        catalog.ReadCache(path, true, null);
                         if (catalog.Ids.Count > 0)
+                        {
+                            catalog.source = catalog.legacyUnstampedCache ? "cache_stale" : "cache_fresh";
+                            catalog.cacheAgeSeconds = Math.Max(0.0, ageSec);
+                            UpdateStats(1, 0, 0, 0);
+                            return catalog;
+                        }
+#else
+                        catalog.ReadCache(path, true, expectedStamp);
+                        // P1-R2-05 / P1-R3-05: Never treat an unstamped legacy array cache as a fresh disk-TTL hit;
+                        // allow live probe to run and upgrade to schema=2, keeping legacy cache strictly as failure fallback.
+                        if (catalog.Ids.Count > 0 && !catalog.legacyUnstampedCache)
                         {
                             catalog.source = "cache_fresh";
                             catalog.cacheAgeSeconds = Math.Max(0.0, ageSec);
                             UpdateStats(1, 0, 0, 0);
                             return catalog;
                         }
+                        catalog = new ModelCatalog();
+#endif
                     }
                 }
                 catch { }
@@ -609,13 +642,16 @@ namespace AgyCodexBridge
 
             // 2. 缓存过期、不存在或显式强制刷新 -> 调用 agy models 实时探测
 #if TESTBRIDGE
+            string delayRaw = Environment.GetEnvironmentVariable("BRIDGE_TEST_CATALOG_DELAY_MS");
+            int delayMs;
+            if (!string.IsNullOrEmpty(delayRaw) && int.TryParse(delayRaw, out delayMs) && delayMs > 0)
+                System.Threading.Thread.Sleep(Math.Min(5000, delayMs));
             catalog.note = null;
             catalog.AddAgy("test-agy-low", "Test AGY (Low)");
             catalog.source = "fixture";
             catalog.observed = DateTime.UtcNow;
             return catalog;
 #else
-            string binary = BinaryLocator.ResolveAgyBinary();
             try
             {
                 if (binary == null) throw new IOException("未找到 Antigravity CLI");
@@ -656,7 +692,7 @@ namespace AgyCodexBridge
             catch (Exception ex)
             {
                 catalog.note = ex.Message;
-                catalog.ReadCache(path, true);
+                catalog.ReadCache(path, true, expectedStamp);
                 if (catalog.Ids.Count > 0)
                 {
                     catalog.source = "cache_stale";
@@ -665,6 +701,7 @@ namespace AgyCodexBridge
                 }
                 else
                 {
+                    catalog.source = "error";
                     UpdateStats(0, 1, 0, 0);
                 }
                 return catalog;
@@ -674,9 +711,17 @@ namespace AgyCodexBridge
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
-                File.WriteAllText(temp, catalog.BuildSortedAgyModels().ToJson(), Utf8NoBom);
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                var wrapper = JsonNode.Obj()
+                    .Set("schema", 2)
+                    .Set("stamp", expectedStamp)
+                    .Set("models", catalog.BuildSortedAgyModels());
+                File.WriteAllText(temp, wrapper.ToJson(), Utf8NoBom);
+                lock (DiskCacheWriteLock)
+                {
+                    if (shouldWriteCache != null && !shouldWriteCache()) return catalog;
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
             }
             catch (Exception)
             {
@@ -692,8 +737,10 @@ namespace AgyCodexBridge
 
         private static string ResolveCodexCachePath()
         {
-            string path = Path.Combine(BinaryLocator.ResolveCodexHome(), "models_cache.json");
-            if (!File.Exists(path))
+            string codexHome = BinaryLocator.ResolveCodexHome();
+            if (string.IsNullOrEmpty(codexHome)) return "";
+            string path = Path.Combine(codexHome, "models_cache.json");
+            if (!File.Exists(path) && !BinaryLocator.HasExplicitCodexHome())
                 path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "models_cache.json");
             return path;
         }
@@ -701,25 +748,43 @@ namespace AgyCodexBridge
         public static string CurrentCodexStamp()
         {
 #if TESTBRIDGE
-            return "fixture-codex-stamp";
+            return (BinaryLocator.IsTestBackendDisabled("codex") ? "disabled" : "fixture-codex-stamp") + "|" + Bridge.SettingsStamp();
 #else
             try
             {
+                string bin = BinaryLocator.ResolveCodexBinary(false) ?? "";
                 string path = ResolveCodexCachePath();
                 JsonNode filter = Bridge.SettingNode("codex_effort_filter");
                 string filterSig = filter != null ? filter.ToJson() : "";
-                if (!File.Exists(path)) return "missing|" + filterSig;
+                if (string.IsNullOrEmpty(bin)) return "uninstalled|" + filterSig + "|" + Bridge.SettingsStamp();
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return bin + "|missing|" + filterSig + "|" + Bridge.SettingsStamp();
                 var fi = new FileInfo(path);
-                return fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + filterSig;
+                return bin + "|" + fi.FullName + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks + "|" + filterSig + "|" + Bridge.SettingsStamp();
             }
             catch { return ""; }
 #endif
         }
 
-        private static List<EffortMeta> ApplyCodexEffortFilter(List<EffortMeta> raw, out bool fellBack)
+        public static string CurrentAgyStamp()
+        {
+#if TESTBRIDGE
+            return BinaryLocator.IsTestBackendDisabled("agy") ? "disabled" : "fixture-agy-stamp";
+#else
+            try
+            {
+                string bin = BinaryLocator.ResolveAgyBinary();
+                if (string.IsNullOrEmpty(bin) || !File.Exists(bin)) return "uninstalled";
+                var fi = new FileInfo(bin);
+                return bin + "|" + fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+            }
+            catch { return ""; }
+#endif
+        }
+
+        private static List<EffortMeta> ApplyCodexEffortFilter(List<EffortMeta> raw, JsonNode filterSnapshot, out bool fellBack)
         {
             fellBack = false;
-            JsonNode filter = Bridge.SettingNode("codex_effort_filter");
+            JsonNode filter = filterSnapshot;
             if (filter == null || filter.Kind == JsonKind.Null) return raw;
 
             HashSet<string> include = null;
@@ -782,14 +847,27 @@ namespace AgyCodexBridge
         {
 #if TESTBRIDGE
             var testCatalog = new ModelCatalog();
+            if (BinaryLocator.IsTestBackendDisabled("codex"))
+            {
+                testCatalog.source = "unavailable";
+                testCatalog.note = "未检测到本机安装 OpenAI Codex (codex.exe)";
+                return testCatalog;
+            }
             testCatalog.Add("test-codex", "Test Codex", new List<string> { "low" }, false,
                 new List<EffortMeta> { new EffortMeta { Id = "low", Label = CodexNativeLabel("low"), Description = "" } }, "low");
             testCatalog.source = "fixture";
             testCatalog.observed = DateTime.UtcNow;
             return testCatalog;
 #else
-            string path = ResolveCodexCachePath();
             var catalog = new ModelCatalog();
+            string codexBin = BinaryLocator.ResolveCodexBinary();
+            if (string.IsNullOrEmpty(codexBin))
+            {
+                catalog.source = "unavailable";
+                catalog.note = "未检测到本机安装 OpenAI Codex (codex.exe)";
+                return catalog;
+            }
+            string path = ResolveCodexCachePath();
             catalog.ReadCache(path, false);
             return catalog;
 #endif
@@ -798,7 +876,7 @@ namespace AgyCodexBridge
         public static string CurrentDshStamp()
         {
 #if TESTBRIDGE
-            return "fixture-dsh-stamp";
+            return BinaryLocator.IsTestBackendDisabled("dsh") ? "disabled" : "fixture-dsh-stamp";
 #else
             string bin = BinaryLocator.ResolveDshBinary();
             return GetDshInstallStamp(bin, BinaryLocator.ResolveDshLlmEntry(bin));
@@ -832,10 +910,16 @@ namespace AgyCodexBridge
             };
         }
 
-        public static ModelCatalog ReadDsh(bool forceRefresh = false)
+        public static ModelCatalog ReadDsh(bool forceRefresh = false, Func<bool> shouldWriteCache = null)
         {
             var catalog = new ModelCatalog();
 #if TESTBRIDGE
+            if (BinaryLocator.IsTestBackendDisabled("dsh"))
+            {
+                catalog.source = "unavailable";
+                catalog.note = "未找到 DeepSeek Harness";
+                return catalog;
+            }
             var testMetas = new List<EffortMeta>
             {
                 new EffortMeta { Id = "low", Label = "Low", Description = "" },
@@ -1005,8 +1089,12 @@ namespace AgyCodexBridge
                     .Set("stamp", stamp)
                     .Set("models", catalog.models);
                 File.WriteAllText(temp, wrapper.ToJson(), Utf8NoBom);
-                if (File.Exists(path)) File.Replace(temp, path, null);
-                else File.Move(temp, path);
+                lock (DiskCacheWriteLock)
+                {
+                    if (shouldWriteCache != null && !shouldWriteCache()) return catalog;
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
             }
             catch (Exception)
             {
@@ -1090,11 +1178,13 @@ namespace AgyCodexBridge
             catch (UnauthorizedAccessException) { }
         }
 
-        private void ReadCache(string path, bool agy)
+        private bool legacyUnstampedCache;
+
+        private void ReadCache(string path, bool agy, string expectedAgyStamp = null)
         {
             try
             {
-                if (!File.Exists(path)) return;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
                 string raw;
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var sr = new StreamReader(fs, Encoding.UTF8))
@@ -1104,7 +1194,32 @@ namespace AgyCodexBridge
 
                 JsonNode root;
                 if (!JsonNode.TryParse(raw, out root)) return;
-                JsonNode array = agy ? root : root["models"];
+                JsonNode array;
+                if (agy)
+                {
+                    if (root.Kind == JsonKind.Object && root.Has("models"))
+                    {
+                        string cachedStamp = root.GetString("stamp", "");
+                        if (string.IsNullOrEmpty(cachedStamp))
+                        {
+                            legacyUnstampedCache = true;
+                        }
+                        else if (!string.IsNullOrEmpty(expectedAgyStamp) && cachedStamp != expectedAgyStamp)
+                        {
+                            return;
+                        }
+                        array = root["models"];
+                    }
+                    else
+                    {
+                        legacyUnstampedCache = true;
+                        array = root;
+                    }
+                }
+                else
+                {
+                    array = root["models"];
+                }
                 if (array == null || array.Kind != JsonKind.Array) return;
 
                 if (agy)
@@ -1118,6 +1233,8 @@ namespace AgyCodexBridge
                 }
                 else
                 {
+                    // P1-R2-04: Capture codex_effort_filter ONCE per ReadCache invocation for consistent per-snapshot filtering
+                    JsonNode filterSnapshot = Bridge.SettingNode("codex_effort_filter");
                     var items = new List<CodexCacheItem>();
                     bool anyFilterFallback = false;
                     foreach (var item in array.AsArray())
@@ -1147,7 +1264,7 @@ namespace AgyCodexBridge
                         }
                         var sorted = SortEffortMetas(rawMetas, CodexEffortOrder);
                         bool fellBack;
-                        var filtered = ApplyCodexEffortFilter(sorted, out fellBack);
+                        var filtered = ApplyCodexEffortFilter(sorted, filterSnapshot, out fellBack);
                         if (fellBack) anyFilterFallback = true;
 
                         items.Add(new CodexCacheItem

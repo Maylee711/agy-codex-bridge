@@ -7,51 +7,483 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v3.4.1)"
+        description: "Release version tag (e.g. v3.5.0)"
         required: true
-        default: "v3.4.1"
+        default: "v3.5.0"
+      expected_exe_sha256:
+        description: "Optional accepted candidate EXE SHA-256 to strictly enforce across all 4 EXE-bearing release packages"
+        required: false
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build-and-verify:
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      plain: ${{ steps.ver.outputs.plain }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve version
+      - name: Resolve and validate version consistency
         id: ver
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            echo "version=${{ inputs.version }}" >> $env:GITHUB_OUTPUT
-          } else {
-            echo "version=${{ github.ref_name }}" >> $env:GITHUB_OUTPUT
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_VERSION } else { $env:REF_NAME }
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: $tag"
+          }
+          if ($env:REF_TYPE -eq "tag" -and $tag -cne $env:REF_NAME) {
+            throw "Requested version ($tag) does not match Git tag ($($env:REF_NAME))"
+          }
+          $plain = $tag.Substring(1)
+          $dshPkg = (Get-Content -Raw -Encoding UTF8 ".\packages\dsh-plugin\package.json") | ConvertFrom-Json
+          if ($dshPkg.version -cne $plain) {
+            throw "packages/dsh-plugin/package.json version ($($dshPkg.version)) != tag version ($plain)"
+          }
+          "version=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "plain=$plain" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build and package release artifacts
+        shell: powershell
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          .\scripts\package-release.ps1 -Version $env:RELEASE_VERSION
+
+      - name: Verify core binary, canonical 11-tool MCP schema, corrupt-boot gate, DSH lifecycle, and install/uninstall safety
+        shell: powershell
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_PLAIN: ${{ steps.ver.outputs.plain }}
+          EXPECTED_EXE_SHA256: ${{ inputs.expected_exe_sha256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $plain = $env:RELEASE_PLAIN
+          $tag = $env:RELEASE_VERSION
+
+          # P1-R4-02: Every smoke stage uses its OWN isolated BRIDGE_V3_HOME and explicitly stops its daemon before moving on!
+          # 1. Core ZIP & exact canonical 11-tool MCP inputSchema SHA-256 contract check
+          $coreSmokeHome = Join-Path $env:RUNNER_TEMP "bridge-smoke-core-home"
+          New-Item -ItemType Directory -Force -Path $coreSmokeHome | Out-Null
+          $env:BRIDGE_V3_HOME = $coreSmokeHome
+          Expand-Archive -Path ".\dist\agy-codex-bridge-$tag-core-win-x64.zip" -DestinationPath ".\smoke\core" -Force
+          $ver = (& .\smoke\core\bin\agy-codex-bridge.exe version).Trim()
+          if ($ver -cne $plain) { throw "Unexpected version: $ver (expected $plain)" }
+          if (Test-Path .\smoke\core\bin\notify.ps1) { throw "Deprecated notify.ps1 should not exist" }
+          $rawList = ('{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & .\smoke\core\bin\agy-codex-bridge.exe mcp)
+          $schemaLine = ($rawList -split "`n" | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -First 1).Trim()
+          $schemaBytes = [System.Text.Encoding]::UTF8.GetBytes($schemaLine)
+          $schemaSha = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($schemaBytes)).Replace('-', '')
+          $expectedSchemaSha = "E24CACCCA6BD70483EA5466CBF6349A72E44C0432DFD0AC5E907FE6EE7A7E571"
+          if ($schemaSha -cne $expectedSchemaSha) {
+            throw "Canonical 11-tool MCP inputSchema SHA-256 drift! actual=$schemaSha expected=$expectedSchemaSha"
+          }
+          $tools = ($schemaLine | ConvertFrom-Json).result.tools
+          $expectedTools = @('bridge_approval','bridge_artifacts','bridge_cancel','bridge_context','bridge_list','bridge_models','bridge_project','bridge_resume','bridge_status','bridge_submit','bridge_system')
+          $actualTools = @($tools | ForEach-Object { $_.name } | Sort-Object)
+          if (($actualTools -join ',') -cne ($expectedTools -join ',')) { throw "MCP tool list mismatch: $($actualTools -join ',')" }
+          $doc = (& .\smoke\core\bin\agy-codex-bridge.exe doctor) | ConvertFrom-Json
+          if ($null -eq $doc.available_backends -or $null -eq $doc.unavailable_backends -or $null -eq $doc.active_bridges) { throw "doctor missing pairwise bridge fields" }
+          if ($doc.selection_policy.skip_uninstalled_backends -ne $true) { throw "doctor missing skip_uninstalled_backends policy" }
+          # Explicitly stop smoke/core daemon AND verify exit code + process exit!
+          $stopCore = (& .\smoke\core\bin\agy-codex-bridge.exe stop-service --strict-instance 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to stop smoke/core daemon: $stopCore" }
+          Start-Sleep -Milliseconds 400
+
+          # 2. Boot-corrupt settings.json fail-closed & dispatch block check (dedicated isolated home)
+          $badHome = Join-Path $env:RUNNER_TEMP "bridge-smoke-corrupt-home"
+          $badWs = Join-Path $env:RUNNER_TEMP "bridge-smoke-corrupt-ws"
+          New-Item -ItemType Directory -Force -Path $badHome, $badWs | Out-Null
+          Set-Content -Path (Join-Path $badHome "settings.json") -Value "{ broken startup json" -Encoding UTF8
+          $env:BRIDGE_V3_HOME = $badHome
+          $sysBad = (& .\smoke\core\bin\agy-codex-bridge.exe system) | ConvertFrom-Json
+          if ($sysBad.max_auto_repair_rounds -ne 0 -or $sysBad.settings_boot_corrupt -ne $true -or $sysBad.restart_required -ne $true) {
+            throw "Boot-corrupt settings did not fail closed with restart_required: $($sysBad | ConvertTo-Json -Compress)"
+          }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          try {
+            $subBadRaw = & .\smoke\core\bin\agy-codex-bridge.exe submit -m gpt-6.3-astra -e high --mode read-only -w $badWs -p "ping" 2>&1
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+          if (($subBadRaw -join "`n") -notmatch 'SETTINGS_BOOT_CORRUPT_RESTART_REQUIRED') {
+            throw "Boot-corrupt settings did not block bridge_submit: $($subBadRaw -join ' ')"
+          }
+          $stopBad = (& .\smoke\core\bin\agy-codex-bridge.exe stop-service --strict-instance 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to stop corrupt-boot smoke daemon: $stopBad" }
+          Start-Sleep -Milliseconds 400
+
+          # 3. DSH Market .tgz packaging + delayed-service & service-replacement ESM Cordis lifecycle test
+          New-Item -ItemType Directory -Force -Path ".\smoke\dsh" | Out-Null
+          tar -xzf ".\dist\dsh-agy-codex-bridge-$plain.tgz" -C ".\smoke\dsh"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract DSH plugin tarball" }
+          foreach ($req in @(
+            ".\smoke\dsh\package\package.json",
+            ".\smoke\dsh\package\cordis.patch.yml",
+            ".\smoke\dsh\package\assets\icon-180.png",
+            ".\smoke\dsh\package\bin\agy-codex-bridge.exe",
+            ".\smoke\dsh\package\lib\index.mjs",
+            ".\smoke\dsh\package\skill\SKILL.md",
+            ".\smoke\dsh\package\scripts\sync-hosts.ps1"
+          )) {
+            if (-not (Test-Path $req)) { throw "Missing required file in DSH tarball: $req" }
+          }
+          $bundledVer = (& .\smoke\dsh\package\bin\agy-codex-bridge.exe version).Trim()
+          if ($bundledVer -cne $plain) { throw "Bundled DSH exe version mismatch: $bundledVer" }
+          $coreExeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath ".\smoke\core\bin\agy-codex-bridge.exe").Hash
+          $dshExeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath ".\smoke\dsh\package\bin\agy-codex-bridge.exe").Hash
+          if ($coreExeSha -cne $dshExeSha) { throw "EXE SHA-256 mismatch between core zip ($coreExeSha) and dsh tgz ($dshExeSha)" }
+          if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_EXE_SHA256) -and $coreExeSha -cne $env:EXPECTED_EXE_SHA256.Trim().ToUpperInvariant()) {
+            throw "Built EXE SHA-256 ($coreExeSha) != accepted candidate EXPECTED_EXE_SHA256 ($($env:EXPECTED_EXE_SHA256))"
+          }
+          node --input-type=module -e "
+            import assert from 'node:assert/strict';
+            import * as mod from './smoke/dsh/package/lib/index.mjs';
+            let mounted = null, disposedMcp = false, rootSkill = null, disposedRoot = false;
+            let mountCount = 0, disposeCount = 0, warnCount = 0;
+            let agentFiberStops = 0, rootAgentStops = 0;
+            const effects = [];
+            const listeners = new Map();
+            const callbacks = new Map();
+            const activeScopes = new Set();
+            const makeAgent = (name, rejectStop = false) => ({
+              name, ctx: {
+                get() { throw Error('un-injected agent service read'); },
+                inject(deps, cb) {
+                  assert.deepEqual(deps, ['skills']);
+                  callbacks.set(name, cb);
+                  let stopped = false;
+                  return { async dispose() {
+                    assert.equal(stopped, false);
+                    stopped = true;
+                    agentFiberStops++;
+                    if (rejectStop) throw Error('synthetic Fiber disposal failure');
+                  } };
+                }
+              }
+            });
+            const delayedAgent = makeAgent('delayed');
+            const existingAgent = makeAgent('existing');
+            const failingAgent = makeAgent('failing', true);
+            const makeSkillsScope = (name, rejectDispose = false) => {
+              const scopeEffects = [];
+              return {
+                scopeEffects,
+                skills: { register() {
+                  assert.equal(activeScopes.has(name), false);
+                  activeScopes.add(name); mountCount++;
+                  return () => {
+                    assert.equal(activeScopes.delete(name), true);
+                    disposeCount++;
+                    if (rejectDispose) throw Error('synthetic skill disposal failure');
+                  };
+                } },
+                get(k) { return this[k]; },
+                effect(fn) { const d = fn(); if (typeof d === 'function') scopeEffects.push(d); }
+              };
+            };
+            const rootServices = {
+              mcpManager: { register(n, cfg) { mounted = { n, cfg }; return () => { disposedMcp = true; }; } },
+              skills: { register(s) { rootSkill = s.name; return () => { disposedRoot = true; }; } },
+              agents: { list() { return [existingAgent]; } }
+            };
+            const rootLogger = { info(){}, warn(){ warnCount++; } };
+            const ctx = {
+              logger: rootLogger,
+              get agents() { throw Error('cannot get property agents without inject'); },
+              get(k) { throw Error('cannot get property ' + k + ' without inject'); },
+              on(ev, fn) { listeners.set(ev, fn); return () => {
+                listeners.delete(ev);
+                if (ev === 'agent/disposed') throw Error('synthetic listener disposal failure');
+              }; },
+              effect(fn) { const d = fn(); if (typeof d === 'function') effects.push(d); },
+              inject(deps, cb) {
+                assert.equal(deps.length, 1);
+                const dep = deps[0], scopedEffects = [];
+                const injected = { logger: rootLogger, [dep]:rootServices[dep],
+                  get(k) { if (k !== dep) throw Error('un-injected service'); return this[k]; },
+                  effect(fn) { const d = fn(); if (typeof d === 'function') scopedEffects.push(d); }
+                };
+                cb(injected);
+                let stopped = false;
+                const fiber = { async dispose() {
+                  assert.equal(stopped, false); stopped = true;
+                  if (dep === 'agents') rootAgentStops++;
+                  for (const d of scopedEffects) await d();
+                } };
+                if (dep !== 'agents') effects.push(() => fiber.dispose());
+                return fiber;
+              }
+            };
+            mod.apply(ctx, {});
+            assert.equal(mounted?.n, 'agy_codex_bridge');
+            assert.ok(mounted.cfg.command.endsWith('agy-codex-bridge.exe'));
+            assert.equal(rootSkill, 'ai-bridge');
+            assert.equal(typeof callbacks.get('existing'), 'function');
+            const e = makeSkillsScope('existing');
+            callbacks.get('existing')(e);
+            assert.equal(mountCount, 1);
+            assert.equal(listeners.get('agent/created')({ agent: delayedAgent }), undefined);
+            const cb = callbacks.get('delayed');
+            assert.equal(typeof cb, 'function');
+            const s1 = makeSkillsScope('s1');
+            cb(s1);
+            assert.equal(mountCount, 2);
+            assert.equal(activeScopes.has('s1'), true);
+            const s2 = makeSkillsScope('s2');
+            cb(s2); // same-tick replacement, before the old scope effect fires
+            assert.equal(mountCount, 3);
+            assert.equal(disposeCount, 1);
+            assert.equal(activeScopes.has('s1'), false);
+            assert.equal(activeScopes.has('s2'), true);
+            for (const d of s1.scopeEffects) d(); // stale cleanup must not remove s2
+            assert.equal(disposeCount, 1);
+            assert.equal(activeScopes.has('s2'), true);
+            const sBad = { logger: rootLogger, skills: { register() { return 'not-a-fn'; } }, get(k) { return this[k]; }, effect() {} };
+            cb(sBad);
+            assert.ok(warnCount >= 1);
+            assert.equal(disposeCount, 2);
+            const s3 = makeSkillsScope('s3', true);
+            cb(s3);
+            assert.equal(mountCount, 4);
+            const s4 = makeSkillsScope('s4');
+            cb(s4); // throwing skill disposer must not block replacement
+            assert.equal(mountCount, 5);
+            assert.equal(disposeCount, 3);
+            assert.equal(activeScopes.has('s4'), true);
+            for (const d of s3.scopeEffects) d();
+            assert.equal(activeScopes.has('s4'), true);
+            assert.equal(listeners.get('agent/disposed')({ agent: delayedAgent }), undefined);
+            assert.equal(activeScopes.has('s4'), false);
+            cb(makeSkillsScope('late-after-dispose'));
+            assert.equal(activeScopes.has('late-after-dispose'), false);
+            listeners.get('agent/created')({ agent: failingAgent });
+            callbacks.get('failing')(makeSkillsScope('failing'));
+            assert.equal(mountCount, 6);
+            // The failing Fiber and an unsubscribe failure must not stop other cleanup.
+            for (const d of [...effects].reverse()) await d();
+            assert.equal(disposedMcp, true);
+            assert.equal(disposedRoot, true);
+            assert.equal(rootAgentStops, 1);
+            assert.equal(agentFiberStops, 3);
+            assert.equal(disposeCount, 6);
+            assert.equal(activeScopes.size, 0);
+            assert.equal(listeners.size, 0);
+            callbacks.get('failing')(makeSkillsScope('late-after-unload'));
+            assert.equal(activeScopes.size, 0);
+            console.log('DSH_TARBALL_SMOKE_OK strict_injection=fiber synchronous_scope=hot_replace stale_disposal=guarded cleanup_faults=isolated');
+          "
+          if ($LASTEXITCODE -ne 0) { throw "DSH ESM smoke failed" }
+
+          # 4. Full ZIP install + EXE SHA match + TOML 0/1/2/multiline/quoted-bracket/commented-env_vars/[[array]] + nonexistent-dir/user-edit/unowned-file uninstall safety
+          Expand-Archive -Path ".\dist\agy-codex-bridge-$tag-full-win-x64.zip" -DestinationPath ".\smoke\full" -Force
+          $fullExeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath ".\smoke\full\bin\agy-codex-bridge.exe").Hash
+          if ($fullExeSha -cne $coreExeSha) { throw "EXE SHA-256 mismatch between core zip ($coreExeSha) and full zip ($fullExeSha)" }
+          $instSmokeHome = Join-Path $env:RUNNER_TEMP "bridge-smoke-install-home"
+          $instSmokeBase = Join-Path $env:RUNNER_TEMP "bridge-smoke-install-base"
+          $instDir = Join-Path $env:RUNNER_TEMP "bridge-inst-test"
+          $wrongInstDir = Join-Path $env:RUNNER_TEMP "bridge-wrong-inst"
+          $missingInstDir = Join-Path $env:RUNNER_TEMP "bridge-nonexistent-inst"
+          $codexTmp = Join-Path $env:RUNNER_TEMP "bridge-codex-tmp"
+          New-Item -ItemType Directory -Force -Path $instSmokeHome, $instSmokeBase, $instDir, $wrongInstDir, $codexTmp | Out-Null
+          $env:BRIDGE_V3_HOME = $instSmokeHome
+          $env:BRIDGE_V3_BASE = $instSmokeBase
+          Set-Content -Path (Join-Path $instDir "my-personal-note.txt") -Value "KEEP_ME" -Encoding UTF8
+          # 4a. TOML 0-section append test (no existing bridge section)
+          $tomlZero = "x = 1`r`n[[projects]]`r`nname = 'alpha'`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $codexTmp "config.toml"), $tomlZero, [System.Text.UTF8Encoding]::new($false))
+          $env:CODEX_HOME = $codexTmp
+          & .\smoke\full\scripts\install.ps1 -Target Codex -NoBuild -InstallDir $instDir
+          $tomlAfterZero = [System.IO.File]::ReadAllText((Join-Path $codexTmp "config.toml"), [System.Text.Encoding]::UTF8)
+          if ($tomlAfterZero -notmatch '\[\[projects\]\]' -or $tomlAfterZero -notmatch '\[mcp_servers\.agy_codex_bridge\]') {
+            throw "TOML 0-section append failed: $tomlAfterZero"
+          }
+          # 4b. TOML 2-duplicate-section abort test
+          $tomlDup = "[mcp_servers.agy_codex_bridge]`r`ncommand = 'a'`r`n[mcp_servers.agy_codex_bridge]`r`ncommand = 'b'`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $codexTmp "config.toml"), $tomlDup, [System.Text.UTF8Encoding]::new($false))
+          $dupFailed = $false
+          try { & .\smoke\full\scripts\sync-hosts.ps1 -BridgeExe (Join-Path $instDir "bin\agy-codex-bridge.exe") -Target Codex } catch { $dupFailed = $true }
+          if (-not $dupFailed) { throw "sync-hosts should have aborted on duplicate TOML sections" }
+          # R8. Verify rejected parent definitions and asymmetric markers before any host write.
+          $syncExe = Join-Path $instDir 'bin\agy-codex-bridge.exe'
+          $cfg = Join-Path $codexTmp 'config.toml'
+          $ag = Join-Path $codexTmp 'AGENTS.md'
+          $agBytes = [IO.File]::ReadAllBytes($ag)
+          $skill = Join-Path $codexTmp 'skills\agy-bridge\SKILL.md'
+          $skillHash = (Get-FileHash -LiteralPath $skill).Hash
+          foreach ($conflict in @('mcp_servers = { other = {} }', "[mcp_servers]`n'agy_codex_bridge' = {}")) {
+            [IO.File]::WriteAllText($cfg, $conflict)
+            $failed = $false
+            try { & .\smoke\full\scripts\sync-hosts.ps1 -BridgeExe $syncExe -Target Codex } catch { $failed = $_.Exception.Message -cmatch '^TOML_INLINE_CONFLICT:' }
+            if (!$failed -or [IO.File]::ReadAllText($cfg) -cne $conflict) { throw 'Inline TOML conflict missed' }
+          }
+          [IO.File]::WriteAllText($cfg, $tomlAfterZero)
+          $left = '<!-- agy-codex-bridge:start -->'
+          $right = '<!-- agy-codex-bridge:end -->'
+          foreach ($bad in @("$left$left$right", "$left$right$right")) {
+            [IO.File]::WriteAllText($ag, $bad)
+            $failed = $false
+            try { & .\smoke\full\scripts\sync-hosts.ps1 -BridgeExe $syncExe -Target Codex } catch { $failed = $_.Exception.Message -match 'INVALID_SHARED_MARKERS' }
+            if (!$failed -or [IO.File]::ReadAllText($ag) -cne $bad -or [IO.File]::ReadAllText($cfg) -cne $tomlAfterZero -or
+              (Get-FileHash -LiteralPath $skill).Hash -cne $skillHash) { throw 'Unbalanced markers mutated host' }
+          }
+          [IO.File]::WriteAllBytes($ag, $agBytes)
+          # 4c. Valid TOML 1.0 1-section comment + multiline literal command + quoted keys + single-quoted triple-quote literal + single-segment dotted key + commented env_vars + valid literal-quoted bracket table + [[examples]]
+          $tomlInit = @(
+            'x = 1',
+            'note = """',
+            '[mcp_servers.agy_codex_bridge]',
+            '"""',
+            '["mcp_servers.agy_codex_bridge"]',
+            'keep_single_segment = true',
+            '[mcp_servers."agy_codex_bridge"] # user comment',
+            "command = '''",
+            'C:\Old\multiline\bridge.exe',
+            "'''",
+            '"args" = [',
+            '  "old-arg"',
+            ']',
+            '"env_vars" = [',
+            '  "MY_CUSTOM_ENV",',
+            '  # "COMMENTED_OUT_VAR"',
+            ']',
+            'Command = "KEEP_CASE_SENSITIVE"',
+            'enabled = false',
+            'custom_flag = 42',
+            "tricky_literal = '""""""'",
+            'custom_doc = """',
+            'command = "inside-multiline-do-not-touch"',
+            '"""',
+            "[projects.'D:\Work\[demo]']",
+            'trust_level = "trusted"',
+            '[[examples]]',
+            'name = "keep-array-table"',
+            ''
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $codexTmp "config.toml"), $tomlInit, [System.Text.UTF8Encoding]::new($false))
+          & .\smoke\full\scripts\install.ps1 -Target Codex -NoBuild -InstallDir $instDir
+          $tomlInstalled = [System.IO.File]::ReadAllText((Join-Path $codexTmp "config.toml"), [System.Text.Encoding]::UTF8)
+          if ($tomlInstalled -notmatch '(?m)^enabled = false\r?$' -or $tomlInstalled -notmatch '(?m)^custom_flag = 42\r?$' -or $tomlInstalled -notmatch 'Command = "KEEP_CASE_SENSITIVE"' -or $tomlInstalled -notmatch 'keep_single_segment = true' -or $tomlInstalled -notmatch 'MY_CUSTOM_ENV' -or $tomlInstalled -match 'COMMENTED_OUT_VAR' -or $tomlInstalled -notmatch 'inside-multiline-do-not-touch' -or $tomlInstalled -notmatch "tricky_literal = '""""""'" -or $tomlInstalled -notmatch "\[projects\.'D:\\Work\\\[demo\]'\]" -or $tomlInstalled -notmatch '\[\[examples\]\]' -or $tomlInstalled -match '(?m)^\s*"args"\s*=') {
+            throw "install/sync lost custom keys, duplicated quoted keys, activated commented env_var, or broke literal/bracketed/array tables: $tomlInstalled"
+          }
+          Set-Content -Path (Join-Path $codexTmp "skills\agy-bridge\my-skill-note.txt") -Value "KEEP_SKILL_USER_FILE" -Encoding UTF8
+          # User-modified managed file must ALSO be preserved on BOTH single-host AND -Target All uninstall!
+          Add-Content -Path (Join-Path $codexTmp "skills\agy-bridge\SKILL.md") -Value "`r`n# USER CUSTOM NOTE" -Encoding UTF8
+
+          # 4c2. Verify DSH empty YAML sequence variants (`[] # existing configuration`) are cleanly replaced while preserving comments (P1-R5-03)
+          $dshTmp = Join-Path $env:RUNNER_TEMP "bridge-dsh-tmp"
+          New-Item -ItemType Directory -Force -Path (Join-Path $dshTmp "profiles\desktop") | Out-Null
+          $env:DSH_HOME = $dshTmp
+          [System.IO.File]::WriteAllText((Join-Path $dshTmp "profiles\desktop\cordis.patch.yml"), "# top user comment`r`n[] # existing configuration`r`n", [System.Text.UTF8Encoding]::new($false))
+          & .\smoke\full\scripts\install.ps1 -Target DSH -NoBuild -InstallDir $instDir
+          $dshPatchAfter = [System.IO.File]::ReadAllText((Join-Path $dshTmp "profiles\desktop\cordis.patch.yml"), [System.Text.Encoding]::UTF8)
+          if ($dshPatchAfter -match '(?m)^\s*\[\s*\]' -or $dshPatchAfter -notmatch 'id:\s*mcp-agy-codex-bridge' -or $dshPatchAfter -notmatch '# top user comment' -or $dshPatchAfter -notmatch '# existing configuration') {
+            throw "DSH empty YAML array variant was not cleanly replaced with comments preserved: $dshPatchAfter"
           }
 
-      - name: Build and package release zips
-        shell: powershell
-        run: |
-          .\scripts\package-release.ps1 -Version "${{ steps.ver.outputs.version }}"
+          # 4d. Preflight failure on wrong InstallDir AND non-existent InstallDir under -Target All must NOT touch codex config.toml!
+          foreach ($badDir in @($wrongInstDir, $missingInstDir)) {
+            $preflightFailed = $false
+            try { & .\smoke\full\scripts\uninstall.ps1 -Target All -InstallDir $badDir } catch { $preflightFailed = $true }
+            if (-not $preflightFailed) { throw "uninstall -Target All with invalid/missing InstallDir ($badDir) should have failed preflight" }
+            $tomlAfterAbort = [System.IO.File]::ReadAllText((Join-Path $codexTmp "config.toml"), [System.Text.Encoding]::UTF8)
+            if ($tomlAfterAbort -cne $tomlInstalled) { throw "uninstall -Target All mutated Codex config before failing preflight ($badDir)!" }
+          }
 
-      - name: Smoke test binary
-        shell: powershell
-        run: |
-          Expand-Archive -Path ".\dist\agy-codex-bridge-${{ steps.ver.outputs.version }}-core-win-x64.zip" -DestinationPath ".\smoke" -Force
-          $ver = & .\smoke\bin\agy-codex-bridge.exe version
-          if ($ver -notmatch '3\.4\.1') { throw "Unexpected version: $ver" }
-          if (Test-Path .\smoke\bin\notify.ps1) { throw "Deprecated notify.ps1 should not exist in v3.4.1" }
-          $tools = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | & .\smoke\bin\agy-codex-bridge.exe mcp | ConvertFrom-Json
-          if ($tools.result.tools.Count -ne 11) { throw "Expected 11 v3 tools, got $($tools.result.tools.Count)" }
-          .\smoke\bin\agy-codex-bridge.exe --help
+          # 4e. Clean -Target All uninstall preserves user files, user-modified SKILL.md, AND pre-existing customized [mcp_servers."agy_codex_bridge"] section (P0-A1)!
+          & .\smoke\full\scripts\uninstall.ps1 -Target All -InstallDir $instDir
+          if (-not (Test-Path (Join-Path $instDir "my-personal-note.txt"))) { throw "Uninstall deleted unmanaged user file in InstallDir!" }
+          if (-not (Test-Path (Join-Path $codexTmp "skills\agy-bridge\my-skill-note.txt"))) { throw "Uninstall deleted user file in Codex skill dir!" }
+          if (-not (Test-Path (Join-Path $codexTmp "skills\agy-bridge\SKILL.md"))) { throw "Uninstall deleted user-modified SKILL.md!" }
+          $tomlAfter = [System.IO.File]::ReadAllText((Join-Path $codexTmp "config.toml"), [System.Text.Encoding]::UTF8)
+          if ($tomlAfter -notmatch '(?m)^x = 1\r?$' -or $tomlAfter -notmatch '(?m)^enabled = false\r?$' -or $tomlAfter -notmatch '(?m)^custom_flag = 42\r?$' -or $tomlAfter -notmatch 'keep_single_segment = true' -or $tomlAfter -notmatch "\[projects\.'D:\\Work\\\[demo\]'\]" -or $tomlAfter -notmatch '\[\[examples\]\]') {
+            throw "Uninstall failed to preserve pre-existing customized Codex section or surrounding valid TOML: $tomlAfter"
+          }
+          # 4f. Fresh bridge-created unmodified section IS cleanly removed on uninstall while preserving surrounding valid TOML!
+          $freshInst = Join-Path $env:RUNNER_TEMP "bridge-fresh-inst"
+          $freshHome = Join-Path $env:RUNNER_TEMP "bridge-fresh-home"
+          $freshCodex = Join-Path $env:RUNNER_TEMP "bridge-fresh-codex"
+          New-Item -ItemType Directory -Force -Path $freshInst, $freshHome, $freshCodex | Out-Null
+          $env:BRIDGE_V3_HOME = $freshHome
+          $env:CODEX_HOME = $freshCodex
+          [System.IO.File]::WriteAllText((Join-Path $freshCodex "config.toml"), "x = 1`r`n[projects.'D:\Work\[demo]']`r`ntrust_level = `"trusted`"`r`n[[examples]]`r`nname = `"keep-array-table`"`r`n", [System.Text.UTF8Encoding]::new($false))
+          & .\smoke\full\scripts\install.ps1 -Target Codex -NoBuild -InstallDir $freshInst
+          $freshManifest = Join-Path $freshInst '.bridge-install-manifest.json'
+          $saved = [IO.File]::ReadAllBytes($freshManifest)
+          try {
+            foreach ($fault in 'missingPipe','emptyPipe','orphanHash') {
+              $record = [Text.Encoding]::UTF8.GetString($saved) | ConvertFrom-Json
+              $reason = 'INVALID_PIPE_BINDING'
+              if ($fault -eq 'missingPipe') { $record.PSObject.Properties.Remove('pipe_name') }
+              if ($fault -eq 'emptyPipe') { $record.pipe_name = '' }
+              if ($fault -eq 'orphanHash') {
+                $record.managed_file_hashes | Add-Member -NotePropertyName 'bin\unowned' -NotePropertyValue $coreExeSha
+                $reason = 'INVALID_CORE_LAYOUT'
+              }
+              [IO.File]::WriteAllText($freshManifest, ($record | ConvertTo-Json -Depth 10))
+              $failed = $false
+              try { & .\smoke\full\scripts\uninstall.ps1 -Target All -InstallDir $freshInst } catch { $failed = $_.Exception.Message -match $reason }
+              if (!$failed -or !(Test-Path "$freshCodex\skills\agy-bridge\SKILL.md")) { throw "Unsafe manifest accepted: $fault" }
+            }
+          } finally { [IO.File]::WriteAllBytes($freshManifest, $saved) }
+          & .\smoke\full\scripts\uninstall.ps1 -Target All -InstallDir $freshInst
+          $freshTomlAfter = [System.IO.File]::ReadAllText((Join-Path $freshCodex "config.toml"), [System.Text.Encoding]::UTF8)
+          if ($freshTomlAfter -match 'agy-codex-bridge\.exe' -or $freshTomlAfter -notmatch "\[projects\.'D:\\Work\\\[demo\]'\]" -or $freshTomlAfter -notmatch '\[\[examples\]\]') {
+            throw "Clean uninstall failed to remove unmodified bridge-created Codex section or broke surrounding TOML: $freshTomlAfter"
+          }
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/*.tgz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify downloaded artifacts against SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(ls -1 *.zip *.tgz | wc -l)" -eq 6
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release (pending post-build acceptance verification)
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           generate_release_notes: true
+          body: |
+            > [!IMPORTANT]
+            > **Draft Release (Pending Binary Acceptance Verification)**: This workflow builds and verifies the 6 release packages with unified EXE SHA-256 and `SHA256SUMS.txt`. Because `.NET Framework 4.x csc.exe` outputs non-deterministic PE metadata across machines, do NOT mark this release public until the exact artifacts attached here (or a locally accepted release bundle with matching `SHA256SUMS.txt`) pass final Windows acceptance verification.
           files: |
+            dist/*.tgz
             dist/*.zip
             dist/SHA256SUMS.txt

@@ -1,8 +1,8 @@
 {
   "name": "agy-codex-bridge",
   "displayName": "AGY <-> Codex <-> DSH Bridge",
-  "version": "3.4.1",
-  "description": "Antigravity、OpenAI Codex 与 DeepSeek Harness 三端原生互通协作：原生思考强度低→高精准对齐、两步选型、单轮审核门禁、零后台自修与免打扰调度。",
+  "version": "3.5.0",
+  "description": "Antigravity、OpenAI Codex 与 DeepSeek Harness 三端原生互通协作：原生思考强度低→高精准对齐、两步选型、单轮审核门禁、配置热重载、缺端自动降级与余下两两互通。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "调用 Codex 帮我直接完成这个模块的实现与自测",

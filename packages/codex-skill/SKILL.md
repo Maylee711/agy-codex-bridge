@@ -13,7 +13,7 @@ description: 当用户明确委托 Antigravity（Gemini / Claude / Orchestrator�
 
 - **铁律 1｜两步精准选型 & 严格低→高排序**：
   - 除非用户**当条消息**已明确写出具体模型和具体思考强度（或指定了固定档模型），否则先用只读 `bridge_models` 查看 agy.model_families 或 dsh.models（仅用户明确要求强刷时传 `force_refresh=true`），并通过 宿主选项卡 执行**两步单选弹窗**：
-    1. **第 1 步（选模型）**：只列出目标端 `bridge_models` 中的原生可见模型（固定档注明免选强度）。若当条消息已指定具体模型，则跳过第 1 步。
+    1. **第 1 步（选模型）**：只列出目标端 `bridge_models` 中 `installed=true` 的原生可见模型（固定档注明免选强度；若某端 `installed=false` 则视为本机未安装，自动跳过且不影响其余两两互通）。若当条消息已指定具体模型，则跳过第 1 步。
     2. **第 2 步（选该模型专属思考强度）**：仅当所选模型 `effort_configurable=true` 时弹出（固定档直接传 `default` 跳过）。**只列出该选定模型自己的 `supported_efforts`**（可附 `effort_options` 中的原生显示名，如 `low (Light)`、`xhigh (Extra High)`），严禁混入其他模型或其他端的档位。
   - **严格低→高排序（明确覆盖工具默认“推荐项置顶”习惯）**：思考强度选项必须严格按 `bridge_models` 返回的顺序**从低到高**排列；如需标注推荐档位或默认档位，**只能在原位置原位加注**（如 `high（推荐）`），**绝对禁止把推荐项挪到第 1 项**。
 - **铁律 2｜新任务必问 & 续聊严禁私自改档**：
@@ -59,10 +59,10 @@ description: 当用户明确委托 Antigravity（Gemini / Claude / Orchestrator�
 18. 对 `recovery_required` 使用 `bridge_artifacts` 的 `recovery_preview`，展示任务、实际文件、原文差异、当前和预期摘要。用户明确决定保留当前内容并结束恢复后，才可用 `close_recovery` 和同次预览的 `recovery_digest`。此操作不重写业务文件，关闭该任务的自动撤销并要求重排受影响步骤。如文件变化，重新核对并再次确认。
 
 
-## v3.4.1 操作速查
+## v3.5.0 操作速查
 
-- `bridge_models` 返回三端原生可见目录（`agy` / `codex` / `dsh`）、各模型专属 `supported_efforts`（严格从低到高）与 `effort_options`（含原生显示名与默认标记），以及 `selection_policy` 两步选型契约。
-- `bridge_submit` 允许 `execution=auto|async|sync`，超过前台等待时间后原任务继续执行。新任务使用唯一请求 ID；传入不属于所选模型原生档位的 `effort` 会被服务端直接拒绝。
+- `bridge_models` 返回三端原生可见目录（`agy` / `codex` / `dsh`）、各端安装状态（`installed`）、可用互通对（`available_backends` / `active_bridges`）、各模型专属 `supported_efforts`（严格从低到高）与 `effort_options`（含原生显示名与默认标记），以及 `selection_policy` 两步选型契约。本机未安装的后端自动标记 `installed=false` 并跳过，其余已安装后端保持两两互通。
+- `bridge_submit` 允许 `execution=auto|async|sync`，超过前台等待时间后原任务继续执行。新任务使用唯一请求 ID；传入不属于所选模型原生档位的 `effort` 或指向未安装后端的 `model` 会被服务端直接拒绝。
 - `bridge_status` 支持 `job_id`、`after_seq`、`wait_seconds`。以最后一个事件序号续取。轮询终止不会取消后台任务。
 - `bridge_cancel` 用于终止指定任务。确认 `cancelled` 后再报告。不要自动撤销已写入文件。
 - `bridge_list` 按工作区、状态或任务链查找。下次交互补充未读的重要事件。
@@ -70,6 +70,6 @@ description: 当用户明确委托 Antigravity（Gemini / Claude / Orchestrator�
 - `bridge_approval` 支持 `list`、`approve`、`reject`。授权不扩大系统权限，恢复需明确指示。出现需交互的系统审批时交给用户。
 - `bridge_context` 支持 `history`、`handoff`、`pin`、`unpin`。以 `context` 传递更新的授权摘要。
 - `bridge_artifacts` 按任务号查询文件差异与成果。合并冲突时保留副本，通知用户。
-- `bridge_system` 支持 `health`、`usage`、`events`、`ack`、`prune`、`storage`、`diagnostics`。只在已汇报后确认对应事件。
+- `bridge_system` 支持 `health`、`verify_runtime`、`usage`、`events`、`ack`、`prune`、`storage`、`diagnostics`，返回 `available_backends`、`active_bridges`、`sync_status` 与 `settings_hot_reload: true`（修改 `settings.json` 中 `max_auto_repair_rounds` / `codex_effort_filter` 等运行期配置后自动热生效，无需重启服务）。只在已汇报后确认对应事件。
 - `bridge_project` 的 `spec` 中，`needs` 为步骤标识数组。`mode` 为 `read-only` 或 `write`，`role` 为 `main` 或 `peer`，`risk` 为 `auto` 或 `high`。记忆字段为 `key`、`value`、`category`（`decision`、`constraint`、`convention`、`milestone`、`lesson`）和可选 `tags` 数组。只读失败重试用 `retry` 并指定 `spec.step`。`share` 使用 `spec.key` 和 `spec.to`。`extend` 的 `calls` 和 `tokens` 均为正增量。预算次数涵盖重试、复核与修复，令牌按后端已报告的用量在下次启动前判断。
 - 旧接口可通过单独的 `mcp --legacy` 入口调用，禁止将新旧接口同时向同一模型注册。

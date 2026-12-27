@@ -19,6 +19,8 @@ internal static partial class Bridge {
 
     class PausedWork:Exception {public PausedWork():base("Project held before next operation"){}}
     static void CheckBoundary(J j){
+        if(IsSettingsBootCorrupt())
+            throw new BridgeException("SETTINGS_BOOT_CORRUPT_RESTART_REQUIRED","SETTINGS_BOOT_CORRUPT_RESTART_REQUIRED: startup settings.json was invalid; fix settings.json and restart the bridge service.");
         if(Stopping.Contains(j.S("job_id"))||j.S("project_id")!=""&&!Granted(j))throw new OperationCanceledException();
         var p=ProjectOf(j);
         if(p!=null&&(p.GetBool("paused")||!CanDispatch(p)))throw new PausedWork();
@@ -34,8 +36,19 @@ internal static partial class Bridge {
             }else Tx(finish);
         }
     }
+    static readonly Dictionary<string,int> PendingUnlaunchedCalls=new Dictionary<string,int>(StringComparer.Ordinal);
+    static int GetPendingUnlaunched(string projectId){
+        int n;return !string.IsNullOrEmpty(projectId)&&PendingUnlaunchedCalls.TryGetValue(projectId,out n)?Math.Max(0,n):0;
+    }
+    static void AdjustPendingUnlaunched(string projectId,int delta){
+        if(string.IsNullOrEmpty(projectId))return;
+        int next=Math.Max(0,GetPendingUnlaunched(projectId)+delta);
+        if(next==0)PendingUnlaunchedCalls.Remove(projectId);else PendingUnlaunchedCalls[projectId]=next;
+    }
     static void WarnBudget(J p){
-        double used=Math.Max((double)p.GetInt("calls")/p.GetInt("call_limit"),(double)p.GetInt("tokens")/p.GetInt("token_limit"));
+        // P1-R2-06: Exclude concurrent not-yet-launched reservations so an unlaunched step that fails pre-launch never triggers a premature budget warning!
+        int effectiveCalls=Math.Max(0,p.GetInt("calls")-GetPendingUnlaunched(p.S("id")));
+        double used=Math.Max((double)effectiveCalls/p.GetInt("call_limit"),(double)p.GetInt("tokens")/p.GetInt("token_limit"));
         int level=used>=1?100:used>=0.8?80:0;
         if(level>p.GetInt("warning")){
             p.Set("warning",level);
@@ -44,32 +57,56 @@ internal static partial class Bridge {
         }
     }
     static Outcome Execute(J j,string dir,string prompt,Stopwatch watch,string purpose="execute"){
-        J p;string id=ID();
+        J p;string id=ID();string projId="";
+        lock(Gate){CheckBoundary(j);}
+        // P1-R2-06: Verify backend executable availability outside Gate and BEFORE inserting model_calls or deducting project call budget.
+        EnsureBackendExecutableReady(j.S("backend"));
         lock(Gate){
-            CheckBoundary(j);p=ProjectOf(j);
+            CheckBoundary(j);p=ProjectOf(j);projId=p!=null?p.S("id"):"";
             string start="INSERT INTO model_calls VALUES("+Q(id)+","+Q(j.S("job_id"))+","+Q(j.S("project_id"))+","+Q(j.S("model"))+","+Q(purpose)+","+Q(Now())+",'');";
             if(p!=null){
                 if(!HasBudget(p))throw new QuotaException();
                 p.Set("calls",p.GetInt("calls")+1);
+                AdjustPendingUnlaunched(projId,1);
                 Persist(p,"call",j.S("step_id")+" "+j.S("model")+" "+purpose,start);
-                WarnBudget(p);
             }else Tx(start);
         }
         Outcome result=null;
-        try{result=RunBackend(j,dir,prompt,watch);return result;}
+        bool launched=false;
+        bool unlaunchedTracked=(projId!="");
+        try{
+            result=RunBackend(j,dir,prompt,watch,()=>{
+                lock(Gate){
+                    launched=true;
+                    if(unlaunchedTracked){AdjustPendingUnlaunched(projId,-1);unlaunchedTracked=false;}
+                    if(p!=null)WarnBudget(p);
+                }
+            });
+            return result;
+        }
         finally{
             lock(Gate){
-                int input=result==null?-1:result.Input,output=result==null?-1:result.Output,cached=result==null?-1:result.Cached;
-                bool unknown=input<0||output<0;
-                var entry=J.Obj().Set("input_tokens",Math.Max(0,input)).Set("output_tokens",Math.Max(0,output)).Set("cached_tokens",Math.Max(0,cached))
-                    .Set("unknown",unknown).Set("cache_unknown",cached<0).Set("ms",result==null?0:result.Ms)
-                    .Set("status",result==null?"interrupted":result.Ok?"completed":"failed");
-                string finish="UPDATE model_calls SET body="+Q(entry.ToJson())+" WHERE id="+Q(id);
-                if(p!=null){
-                    if(unknown)p.Set("unmetered",p.GetInt("unmetered")+1);
-                    p.Set("tokens",Math.Min(2000000000L,p.GetInt("tokens")+(long)Math.Max(0,input)+Math.Max(0,output)));
-                    Persist(p,"","",finish);WarnBudget(p);
-                }else Tx(finish);
+                if(unlaunchedTracked){AdjustPendingUnlaunched(projId,-1);unlaunchedTracked=false;}
+                if(result==null&&!launched){
+                    // P1-R2-06: Release reserved call budget & delete uncommitted call row when pre-launch validation fails before any backend process starts.
+                    string rollback="DELETE FROM model_calls WHERE id="+Q(id);
+                    if(p!=null){
+                        p.Set("calls",Math.Max(0,p.GetInt("calls")-1));
+                        Persist(p,"","",rollback);
+                    }else Tx(rollback);
+                }else{
+                    int input=result==null?-1:result.Input,output=result==null?-1:result.Output,cached=result==null?-1:result.Cached;
+                    bool unknown=input<0||output<0;
+                    var entry=J.Obj().Set("input_tokens",Math.Max(0,input)).Set("output_tokens",Math.Max(0,output)).Set("cached_tokens",Math.Max(0,cached))
+                        .Set("unknown",unknown).Set("cache_unknown",cached<0).Set("ms",result==null?0:result.Ms)
+                        .Set("status",result==null?"interrupted":result.Ok?"completed":"failed");
+                    string finish="UPDATE model_calls SET body="+Q(entry.ToJson())+" WHERE id="+Q(id);
+                    if(p!=null){
+                        if(unknown)p.Set("unmetered",p.GetInt("unmetered")+1);
+                        p.Set("tokens",Math.Min(2000000000L,p.GetInt("tokens")+(long)Math.Max(0,input)+Math.Max(0,output)));
+                        Persist(p,"","",finish);WarnBudget(p);
+                    }else Tx(finish);
+                }
             }
         }
     }

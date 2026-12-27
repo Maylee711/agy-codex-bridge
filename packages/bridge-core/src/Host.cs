@@ -30,31 +30,59 @@ internal static partial class Bridge {
         return new NamedPipeServerStream(Pipe,PipeDirection.InOut,-1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,32768,32768,acl);
     }
     static bool IsMigrationOwnerAlive(J lockObj){
-        int pid=lockObj.GetInt("pid",-1);
-        if(pid<=0)return false;
+        int pid;
+        if(!lockObj.Has("pid") || lockObj["pid"].Kind!=JsonKind.Number ||
+           !int.TryParse(lockObj["pid"].AsString(),NumberStyles.None,CultureInfo.InvariantCulture,out pid) || pid<=0)return false;
         try{
             using(var p=Process.GetProcessById(pid)){
                 if(p.HasExited)return false;
                 string expectedStart=lockObj.S("process_start_utc");
-                if(expectedStart=="")return true;
-                return p.StartTime.ToUniversalTime().ToString("o")==expectedStart;
+                return !string.IsNullOrWhiteSpace(expectedStart) &&
+                    p.StartTime.ToUniversalTime().ToString("o",CultureInfo.InvariantCulture)==expectedStart && !p.HasExited;
             }
         }catch{return false;}
     }
-    static void CheckMigrationLock(string providedToken){
-        if(!Production)return;
-        string migLock=Path.Combine(BaseDir,"migration.lock");
-        if(!File.Exists(migLock))return;
+    internal static bool TryCheckMigrationLock(string providedToken,string baseDir,bool isProduction){
+        if(!isProduction)return false;
+        string migLock=Path.Combine(baseDir,"migration.lock");
+        if(!File.Exists(migLock))return false;
+        Check((File.GetAttributes(migLock)&FileAttributes.ReparsePoint)==0,"MIGRATION_RECOVERY_REQUIRED");
         string raw=Read(migLock).Trim();
         J lockObj;
-        if(!J.TryParse(raw,out lockObj)||lockObj.Kind!=JsonKind.Object){
-            Check(!string.IsNullOrEmpty(providedToken)&&providedToken==raw,"MIGRATION_IN_PROGRESS");
-            return;
+        // Legacy text and incomplete records still block access, but cannot prove migration ownership.
+        Check(J.TryParse(raw,out lockObj) && lockObj!=null && lockObj.Kind==JsonKind.Object &&
+              lockObj.Has("token") && lockObj["token"].Kind==JsonKind.String &&
+              !string.IsNullOrWhiteSpace(lockObj.S("token")) &&
+              lockObj.Has("process_start_utc") && lockObj["process_start_utc"].Kind==JsonKind.String &&
+              IsMigrationOwnerAlive(lockObj),"MIGRATION_RECOVERY_REQUIRED");
+        Check(string.Equals(providedToken,lockObj.S("token"),StringComparison.Ordinal),"MIGRATION_IN_PROGRESS");
+        return true;
+    }
+    static bool CheckMigrationLock(string providedToken){
+        return TryCheckMigrationLock(providedToken,BaseDir,Production);
+    }
+    internal static void ValidateRequestIdentity(string reqTool,J reqArgs,string clientBase,string clientExe,string clientVer,bool validMigration,string expectedBaseDir,string expectedExe,string expectedVersion,bool isProduction){
+        if(!string.IsNullOrEmpty(clientBase)){
+            string normClientBase=NormalizeDirKey(clientBase);
+            if(normClientBase==""||!Same(normClientBase,NormalizeDirKey(expectedBaseDir)))
+                throw new BridgeException("BASE_DIR_MISMATCH","BASE_DIR_MISMATCH: running daemon uses "+expectedBaseDir+" but client requested "+clientBase);
         }
-        string expectedTok=lockObj.S("token");
-        if(!string.IsNullOrEmpty(providedToken)&&!string.IsNullOrEmpty(expectedTok)&&providedToken==expectedTok)return;
-        Check(!IsMigrationOwnerAlive(lockObj),"MIGRATION_IN_PROGRESS");
-        throw new InvalidOperationException("MIGRATION_RECOVERY_REQUIRED");
+        if(reqTool=="shutdown"){
+            // P1-R3-06: Enforce all 3 identity fields (client_exe, client_version, client_base_dir) for ANY --strict-instance shutdown
+            // (production OR isolated BRIDGE_V3_HOME) and for production shutdowns unless backed by a verified live migration.lock!
+            bool strictReq=(reqArgs!=null&&reqArgs.GetBool("strict_instance"))||(isProduction&&!validMigration);
+            if(strictReq){
+                if(string.IsNullOrEmpty(clientExe)||string.IsNullOrEmpty(clientVer)||string.IsNullOrEmpty(clientBase))
+                    throw new BridgeException("INSTANCE_EXE_MISMATCH","INSTANCE_EXE_MISMATCH: strict shutdown requires client_exe, client_version, and client_base_dir");
+            }
+            if(!string.IsNullOrEmpty(clientExe)){
+                string normClientExe=NormalizeDirKey(clientExe);
+                if(normClientExe==""||!Same(normClientExe,NormalizeDirKey(expectedExe)))
+                    throw new BridgeException("INSTANCE_EXE_MISMATCH","INSTANCE_EXE_MISMATCH: running daemon exe is "+expectedExe+" but client requested shutdown from "+clientExe);
+            }
+            if(!string.IsNullOrEmpty(clientVer)&&!string.Equals(clientVer,expectedVersion,StringComparison.OrdinalIgnoreCase))
+                throw new BridgeException("INSTANCE_EXE_MISMATCH","INSTANCE_EXE_MISMATCH: running daemon version is "+expectedVersion+" but client requested shutdown from "+clientVer);
+        }
     }
     static void Serve(NamedPipeServerStream pipe){
         using(pipe){
@@ -73,22 +101,211 @@ internal static partial class Bridge {
                     }finally{timeout.Dispose();}
                 };
                 try{
-                    CheckMigrationLock(input.S("migration_token"));
-                    result=Dispatch(input.S("tool"),input["args"]??J.Obj());
+                    string reqMigTok=input.S("migration_token");
+                    bool validMigration=CheckMigrationLock(reqMigTok);
+                    string clientBase=input.S("client_base_dir");
+                    string clientExe=input.S("client_exe");
+                    string clientVer=input.S("client_version");
+                    string reqTool=input.S("tool");
+                    J reqArgs=input["args"]??J.Obj();
+                    ValidateRequestIdentity(reqTool,reqArgs,clientBase,clientExe,clientVer,validMigration,BaseDir,Exe,Version,Production);
+                    result=Dispatch(reqTool,reqArgs);
                 }
-                catch(Exception e){result=Err("BRIDGE_ERROR",e.Message);}
+                catch(Exception e){result=ErrFromException("BRIDGE_ERROR",e);}
                 WritePacket(pipe,result);
             }catch(IOException){}catch(ObjectDisposedException){}catch(Exception e){Console.Error.WriteLine(Clean(e.Message));}
             finally{InteractiveConfirm=null;lock(Gate){last=DateTime.UtcNow;clients--;}}
         }
     }
-    // Existing stdio clients from another executable path share the same session. Keep serving them until they reconnect.
+    // Existing stdio MCP clients from another executable path sharing the SAME production instance keep the daemon alive until they reconnect.
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessBasicInfo64 {
+        public IntPtr Reserved1;
+        public IntPtr PebBaseAddress;
+        public IntPtr Reserved2_0;
+        public IntPtr Reserved2_1;
+        public IntPtr UniqueProcessId;
+        public IntPtr Reserved3;
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern IntPtr OpenProcess(uint dwDesiredAccess,bool bInheritHandle,int dwProcessId);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool ReadProcessMemory(IntPtr hProcess,IntPtr lpBaseAddress,byte[] lpBuffer,int dwSize,out IntPtr lpNumberOfBytesRead);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool IsWow64Process(IntPtr hProcess,out bool wow64Process);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr processHandle,int processInformationClass,ref ProcessBasicInfo64 processInformation,int processInformationLength,out int returnLength);
+
+    internal static List<string> ParseWindowsCommandLineArgs(string cmdLine){
+        var args=new List<string>();
+        if(string.IsNullOrWhiteSpace(cmdLine))return args;
+        int i=0,n=cmdLine.Length;
+        while(i<n){
+            while(i<n&&char.IsWhiteSpace(cmdLine[i]))i++;
+            if(i>=n)break;
+            var sb=new StringBuilder();
+            bool inQuotes=false;
+            while(i<n){
+                char c=cmdLine[i];
+                if(c=='\\'){
+                    int bs=0;
+                    while(i<n&&cmdLine[i]=='\\'){bs++;i++;}
+                    if(i<n&&cmdLine[i]=='"'){
+                        sb.Append('\\',bs/2);
+                        if((bs%2)==0){inQuotes=!inQuotes;i++;}
+                        else{sb.Append('"');i++;}
+                    }else sb.Append('\\',bs);
+                }else if(c=='"'){
+                    inQuotes=!inQuotes;i++;
+                }else if(!inQuotes&&char.IsWhiteSpace(c)){
+                    break;
+                }else{
+                    sb.Append(c);i++;
+                }
+            }
+            args.Add(sb.ToString());
+        }
+        return args;
+    }
+    internal static bool IsMcpClientCommandLine(string cmdLine){
+        // P2-R2-04: Parse Windows argv tokens and strictly require argv[1] (the mode argument immediately following exe)
+        // to be "mcp" or "mcp-server", allowing at most one optional "--legacy" flag.
+        var argv=ParseWindowsCommandLineArgs(cmdLine);
+        if(argv.Count<2||argv.Count>3)return false;
+        string mode=argv[1];
+        bool modeOk=string.Equals(mode,"mcp",StringComparison.OrdinalIgnoreCase)||string.Equals(mode,"mcp-server",StringComparison.OrdinalIgnoreCase);
+        if(!modeOk)return false;
+        if(argv.Count==3&&!string.Equals(argv[2],"--legacy",StringComparison.OrdinalIgnoreCase))return false;
+        return true;
+    }
+    static string NormalizeDirKey(string path){
+        if(string.IsNullOrWhiteSpace(path))return "";
+        try{return Path.GetFullPath(path.Trim().Trim('"')).TrimEnd('\\','/');}
+        catch{return "";}
+    }
+    internal static bool TryInspectProcessPeb(int pid,out string cmdLine,out string procBaseDir,out string procHome,out bool envComplete){
+        cmdLine="";procBaseDir="";procHome="";envComplete=false;
+        if(IntPtr.Size!=8||pid<=0)return false;
+        IntPtr h=OpenProcess(0x0410u,false,pid); // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+        if(h==IntPtr.Zero)return false;
+        try{
+            bool wow64;
+            // Fail closed if IsWow64Process fails OR target is WoW64 (32-bit PEB layout differs)
+            if(!IsWow64Process(h,out wow64)||wow64)return false;
+            var pbi=new ProcessBasicInfo64();
+            int retLen;
+            if(NtQueryInformationProcess(h,0,ref pbi,Marshal.SizeOf(typeof(ProcessBasicInfo64)),out retLen)!=0||pbi.PebBaseAddress==IntPtr.Zero)
+                return false;
+            byte[] ptrBuf=new byte[8];
+            IntPtr read;
+            // x64 PEB.ProcessParameters is at offset 0x20
+            if(!ReadProcessMemory(h,new IntPtr(pbi.PebBaseAddress.ToInt64()+0x20),ptrBuf,8,out read)||read.ToInt64()!=8)
+                return false;
+            long procParams=BitConverter.ToInt64(ptrBuf,0);
+            if(procParams==0)return false;
+            // x64 RTL_USER_PROCESS_PARAMETERS.CommandLine (UNICODE_STRING: 16 bytes) at offset 0x70
+            byte[] usBuf=new byte[16];
+            if(!ReadProcessMemory(h,new IntPtr(procParams+0x70),usBuf,16,out read)||read.ToInt64()!=16)
+                return false;
+            int cmdBytes=BitConverter.ToUInt16(usBuf,0);
+            long cmdPtr=BitConverter.ToInt64(usBuf,8);
+            if(cmdPtr!=0&&cmdBytes>0&&cmdBytes<=32768){
+                byte[] cb=new byte[cmdBytes];
+                if(ReadProcessMemory(h,new IntPtr(cmdPtr),cb,cmdBytes,out read)&&read.ToInt64()==cmdBytes)
+                    cmdLine=Encoding.Unicode.GetString(cb);
+            }
+            // x64 RTL_USER_PROCESS_PARAMETERS.Environment pointer at offset 0x80 (page-aligned chunked read up to 256 KB)
+            if(ReadProcessMemory(h,new IntPtr(procParams+0x80),ptrBuf,8,out read)&&read.ToInt64()==8){
+                ulong envAddr=(ulong)BitConverter.ToInt64(ptrBuf,0);
+                if(envAddr!=0){
+                    var sb=new StringBuilder();
+                    int totalRead=0;
+                    bool sawEnd=false;
+                    while(totalRead<262144&&!sawEnd){
+                        int toPageEnd=(int)(4096UL-(envAddr&0xFFFUL));
+                        if(toPageEnd<=0||toPageEnd>4096)toPageEnd=4096;
+                        if((toPageEnd&1)==1)toPageEnd--;
+                        if(toPageEnd<=0)break;
+                        byte[] chunk=new byte[toPageEnd];
+                        if(!ReadProcessMemory(h,new IntPtr((long)envAddr),chunk,toPageEnd,out read)||read.ToInt64()<2)break;
+                        int got=(int)read.ToInt64();
+                        int chars=got/2;
+                        for(int ci=0;ci<chars;ci++){
+                            char ch=(char)(chunk[ci*2]|(chunk[ci*2+1]<<8));
+                            if(ch=='\0'){
+                                if(sb.Length==0){sawEnd=true;break;}
+                                string entry=sb.ToString();
+                                sb.Length=0;
+                                int eq=entry.IndexOf('=');
+                                if(eq>0){
+                                    string k=entry.Substring(0,eq);
+                                    if(string.Equals(k,"BRIDGE_V3_BASE",StringComparison.OrdinalIgnoreCase))procBaseDir=entry.Substring(eq+1).Trim();
+                                    else if(string.Equals(k,"BRIDGE_V3_HOME",StringComparison.OrdinalIgnoreCase))procHome=entry.Substring(eq+1).Trim();
+                                }
+                            }else sb.Append(ch);
+                        }
+                        envAddr+=(ulong)got;
+                        totalRead+=got;
+                    }
+                    envComplete=sawEnd;
+                }
+            }
+            return !string.IsNullOrEmpty(cmdLine);
+        }catch{return false;}
+        finally{CloseHandle(h);}
+    }
+    internal static bool IsMatchingOlderClient(string currentExe,string currentBaseDir,string otherExe,string otherCmdLine,string otherBaseDir,string otherHome,bool inspected,bool envComplete=true){
+        if(string.IsNullOrEmpty(otherExe)||Same(otherExe,currentExe))return false;
+        string normCurBase=NormalizeDirKey(currentBaseDir);
+        if(!inspected){
+            // Fallback when PEB cannot be inspected (e.g. privilege boundary): only match binaries under the same BaseDir tree.
+            return normCurBase!=""&&Overlap(NormalizeDirKey(otherExe),normCurBase);
+        }
+        // 1) Role check: only long-lived MCP stdio clients keep this daemon alive.
+        if(!IsMcpClientCommandLine(otherCmdLine))return false;
+        // 2) If environment block was NOT completely read to double-null terminator, fall back conservatively to same BaseDir tree only.
+        if(!envComplete){
+            return normCurBase!=""&&Overlap(NormalizeDirKey(otherExe),normCurBase);
+        }
+        // 3) Instance isolation: isolated BRIDGE_V3_HOME processes never attach to the production pipe.
+        if(!string.IsNullOrWhiteSpace(otherHome))return false;
+        // 4) Explicit BRIDGE_V3_BASE check: must match this daemon's BaseDir.
+        if(!string.IsNullOrWhiteSpace(otherBaseDir)){
+            string normOtherBase=NormalizeDirKey(otherBaseDir);
+            return normOtherBase!=""&&Same(normOtherBase,normCurBase);
+        }
+        // 5) Legacy MCP client without BRIDGE_V3_BASE: match only if binary sits inside our BaseDir (e.g. versions\3.4.1)
+        //    OR our daemon runs on the default %LOCALAPPDATA%\AgyCodexBridge\v3 BaseDir.
+        if(normCurBase!=""&&Overlap(NormalizeDirKey(otherExe),normCurBase))return true;
+        string defaultBase=NormalizeDirKey(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"AgyCodexBridge\v3"));
+        return defaultBase!=""&&Same(normCurBase,defaultBase);
+    }
+    static readonly object OlderClientLock=new object();
+    static DateTime olderClientCheckedUtc=DateTime.MinValue;
+    static bool olderClientCached;
     static bool OlderClient(){
         if(!Production)return false;
-        foreach(var p in Process.GetProcessesByName("agy-codex-bridge"))using(p){
-            try{if(p.SessionId==Process.GetCurrentProcess().SessionId && !Same(p.MainModule.FileName,Exe))return true;}catch{}
+        lock(OlderClientLock){
+            if((DateTime.UtcNow-olderClientCheckedUtc).TotalSeconds<5)return olderClientCached;
         }
-        return false;
+        bool found=false;
+        try{
+            var cur=Process.GetCurrentProcess();
+            int curPid=cur.Id,curSession=cur.SessionId;
+            foreach(var p in Process.GetProcessesByName("agy-codex-bridge"))using(p){
+                try{
+                    if(p.Id==curPid||p.SessionId!=curSession)continue;
+                    string otherExe=p.MainModule.FileName;
+                    if(Same(otherExe,Exe))continue;
+                    string cmd,pBase,pHome;
+                    bool envComplete;
+                    bool inspected=TryInspectProcessPeb(p.Id,out cmd,out pBase,out pHome,out envComplete);
+                    if(IsMatchingOlderClient(Exe,BaseDir,otherExe,cmd,pBase,pHome,inspected,envComplete)){found=true;break;}
+                }catch{}
+            }
+        }catch{}
+        lock(OlderClientLock){olderClientCached=found;olderClientCheckedUtc=DateTime.UtcNow;}
+        return found;
     }
     static void Host(bool waitHandover=false,string acquiredEvent="",string dbReleaseEvent=""){
         using(var mutex=new Mutex(false,@"Local\"+Pipe)){
@@ -108,28 +325,45 @@ internal static partial class Bridge {
                 try{if(!mutex.WaitOne(0))return;}catch(AbandonedMutexException){}
             }
             ThreadPool.SetMinThreads(32,32);
-            string codexHome=Settings.S("codex_home");
+            lock(Gate){Open();}
+            string codexHome=BootSettingString("codex_home");
             if(codexHome!=""){
-                Check(Path.IsPathRooted(codexHome)&&Directory.Exists(codexHome),"INVALID_CODEX_HOME");
-                Environment.SetEnvironmentVariable("CODEX_HOME",codexHome,EnvironmentVariableTarget.Process);
+                try{
+                    string realCodexHome;
+                    if(BinaryLocator.IsSafeLocalAbsolutePath(codexHome)&&Directory.Exists(codexHome)&&BinaryLocator.TryResolveRealPathStrict(codexHome,out realCodexHome))
+                        Environment.SetEnvironmentVariable("CODEX_HOME",realCodexHome,EnvironmentVariableTarget.Process);
+                    else {BinaryLocator.InvalidConfiguredCodexHome=true;HealthError="INVALID_CODEX_HOME";}
+                }catch{BinaryLocator.InvalidConfiguredCodexHome=true;HealthError="INVALID_CODEX_HOME";}
             }
-            string dshHome=Settings.S("dsh_home");
+            string dshHome=BootSettingString("dsh_home");
             if(dshHome!=""){
-                string realDshHome;
-                if(Path.IsPathRooted(dshHome)&&Directory.Exists(dshHome)&&BinaryLocator.TryResolveRealPathStrict(dshHome,out realDshHome))
-                    Environment.SetEnvironmentVariable("DSH_HOME",realDshHome,EnvironmentVariableTarget.Process);
-                else {BinaryLocator.InvalidConfiguredDshHome=true;HealthError="INVALID_DSH_HOME";}
+                try{
+                    string realDshHome;
+                    if(BinaryLocator.IsSafeLocalAbsolutePath(dshHome)&&Directory.Exists(dshHome)&&BinaryLocator.TryResolveRealPathStrict(dshHome,out realDshHome))
+                        Environment.SetEnvironmentVariable("DSH_HOME",realDshHome,EnvironmentVariableTarget.Process);
+                    else {BinaryLocator.InvalidConfiguredDshHome=true;HealthError="INVALID_DSH_HOME";}
+                }catch{BinaryLocator.InvalidConfiguredDshHome=true;HealthError="INVALID_DSH_HOME";}
             }
-            lock(Gate){Open();UpdateLogin();TickProjects();}
+            lock(Gate){UpdateLogin();if(!IsSettingsBootCorrupt())TickProjects();}
             DateTime maintenance=DateTime.MinValue;
             var pulse=new Timer(PulseService,null,150,250);
             while(!shutdown){
                 var listener=Listener();
                 var ready=listener.BeginWaitForConnection(null,null);
                 while(!ready.AsyncWaitHandle.WaitOne(500)){
+                    bool idleDue=false;
                     lock(Gate){
                         // Dispatch runs on the independent timer even while clients continuously poll.
-                        if(shutdown || (clients==0&&!Jobs.Any(Active)&&(DateTime.UtcNow-last).TotalSeconds>Setting("idle_seconds",900)&&!OlderClient())){shutdown=true;break;}
+                        if(shutdown)break;
+                        idleDue=(clients==0&&!Jobs.Any(Active)&&(DateTime.UtcNow-last).TotalSeconds>Setting("idle_seconds",900));
+                    }
+                    if(idleDue&&!OlderClient()){
+                        lock(Gate){
+                            if(clients==0&&!Jobs.Any(Active)&&(DateTime.UtcNow-last).TotalSeconds>Setting("idle_seconds",900)){shutdown=true;break;}
+                        }
+                    }
+                    lock(Gate){
+                        if(shutdown)break;
                         try{Reap();}catch(Exception e){Console.Error.WriteLine(Clean(e.Message));}
                         if((DateTime.UtcNow-maintenance).TotalMinutes>30){
                             maintenance=DateTime.UtcNow;
@@ -151,13 +385,20 @@ internal static partial class Bridge {
                 ThreadPool.QueueUserWorkItem(delegate{Serve(session);});
             }
             pulse.Dispose();CloseWatches();
+            WaitCatalogShutdown();
             lock(Gate){
                 // A shutdown request must not race a submission already being dispatched or an async Reap() persisting exit_unverified.
                 while(clients>0||Jobs.Any(Active)||RetiringChains.Count>0||RetiringWorkspaces.Count>0)Monitor.Wait(Gate,250);
                 StopPool();
                 while(RetiringChains.Count>0||RetiringWorkspaces.Count>0)Monitor.Wait(Gate,50);
-                sqlite3_close(db);
             }
+            // P1-R3-05: Strict lock order CatalogPersistLock -> Gate prevents deadlock with catalog SQLite commit
+            // and guarantees no background catalog task can ever touch a closed handle.
+            IntPtr dbToClose;
+            lock(CatalogPersistLock){
+                lock(Gate){dbToClose=db;db=IntPtr.Zero;}
+            }
+            if(dbToClose!=IntPtr.Zero)sqlite3_close(dbToClose);
             mutex.ReleaseMutex();
         }
     }
@@ -172,12 +413,12 @@ internal static partial class Bridge {
         var b=new byte[n];int pos=0;
         while(pos<n){
             int rem=budgetMs-(int)sw.ElapsedMilliseconds;
-            if(rem<=0)throw new TimeoutException("Bridge RPC read timeout");
+            if(rem<=0)throw new BridgeException("BRIDGE_RPC_TIMEOUT","BRIDGE_RPC_TIMEOUT: bridge RPC read timeout");
             using(var cts=new CancellationTokenSource(rem))
             using(cts.Token.Register(()=>{try{stream.Dispose();}catch{}})){
                 int got;
                 try{got=stream.ReadAsync(b,pos,n-pos,cts.Token).GetAwaiter().GetResult();}
-                catch(Exception){if(cts.IsCancellationRequested)throw new TimeoutException("Bridge RPC read timeout");throw;}
+                catch(Exception){if(cts.IsCancellationRequested)throw new BridgeException("BRIDGE_RPC_TIMEOUT","BRIDGE_RPC_TIMEOUT: bridge RPC read timeout");throw;}
                 if(got==0)throw new EndOfStreamException();
                 pos+=got;
             }
@@ -198,14 +439,14 @@ internal static partial class Bridge {
         if(bytes.Length>16*1024*1024)bytes=Utf.GetBytes(Err("RESULT_TOO_LARGE","Use the artifact files").ToJson());
         byte[] hdr=BitConverter.GetBytes(bytes.Length);
         int rem=budgetMs-(int)sw.ElapsedMilliseconds;
-        if(rem<=0)throw new TimeoutException("Bridge RPC write timeout");
+        if(rem<=0)throw new BridgeException("BRIDGE_RPC_TIMEOUT","BRIDGE_RPC_TIMEOUT: bridge RPC write timeout");
         using(var cts=new CancellationTokenSource(rem))
         using(cts.Token.Register(()=>{try{stream.Dispose();}catch{}})){
             try{
                 stream.WriteAsync(hdr,0,4,cts.Token).GetAwaiter().GetResult();
                 stream.WriteAsync(bytes,0,bytes.Length,cts.Token).GetAwaiter().GetResult();
                 stream.FlushAsync(cts.Token).GetAwaiter().GetResult();
-            }catch(Exception){if(cts.IsCancellationRequested)throw new TimeoutException("Bridge RPC write timeout");throw;}
+            }catch(Exception){if(cts.IsCancellationRequested)throw new BridgeException("BRIDGE_RPC_TIMEOUT","BRIDGE_RPC_TIMEOUT: bridge RPC write timeout");throw;}
         }
     }
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
@@ -245,12 +486,14 @@ internal static partial class Bridge {
                 int connectMs=noAutoStart?(rpcTimeoutMs>0?Math.Min(400,rpcTimeoutMs):400):(i==0?80:i==1?1500:12000);
                 try{pipe.Connect(connectMs);}
                 catch(TimeoutException){
-                    if(i==2||noAutoStart)throw;
+                    if(i==2||noAutoStart)
+                        throw new BridgeException("BRIDGE_SERVICE_UNREACHABLE","BRIDGE_SERVICE_UNREACHABLE: no running bridge service accepted pipe connection");
                     CheckMigrationLock(migTok);
                     LaunchService();
                     continue;
                 }
                 var pkt=J.Obj().Set("tool",tool).Set("args",args).Set("interactive",CanAsk);
+                if(Production||tool=="shutdown")pkt.Set("client_base_dir",BaseDir).Set("client_version",Version).Set("client_exe",Exe);
                 if(migTok!="")pkt.Set("migration_token",migTok);
                 if(rpcTimeoutMs>0){
                     WritePacketTimed(pipe,pkt,sw,rpcTimeoutMs);
@@ -364,7 +607,7 @@ internal static partial class Bridge {
                 var report=Call(name,args,callback,cancel.Token);
                 TrackLease(name,args,report);
                 if(!cancel.IsCancellationRequested)Send(Answer(id,ToolResult(report)),header);
-            }catch(Exception e){if(!cancel.IsCancellationRequested)Send(Answer(id,ToolResult(Err("REQUEST_FAILED",e.Message))),header);}
+            }catch(Exception e){if(!cancel.IsCancellationRequested)Send(Answer(id,ToolResult(ErrFromException("REQUEST_FAILED",e))),header);}
             finally{lock(Requests){Requests.Remove(key);cancel.Dispose();Monitor.PulseAll(Requests);}}
         });
     }
@@ -398,6 +641,7 @@ internal static partial class Bridge {
             }
             if(mode=="pipe-name"){Console.WriteLine(Pipe);return 0;}
             if(mode=="validate-dsh-yaml"){
+                EnsureStoragePathsSafe(false);
                 Check(argv.Length>=3,"Usage: validate-dsh-yaml <patchFile> <expectedExe>");
                 Console.WriteLine(ValidateDshYamlManaged(argv[1],argv[2],10000).ToJson());
                 return 0;
@@ -427,7 +671,7 @@ internal static partial class Bridge {
             }
             J value=Call(tool,args,null,CancellationToken.None);
             Console.WriteLine(value.ToJson());return value.Has("error")||!value.GetBool("success",true)?2:0;
-        }catch(Exception e){Console.WriteLine(Err("CLIENT_ERROR",e.Message).ToJson());return 2;}
+        }catch(Exception e){Console.WriteLine(ErrFromException("CLIENT_ERROR",e).ToJson());return 2;}
     }
 
 }

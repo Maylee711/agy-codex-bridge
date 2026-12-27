@@ -2,6 +2,7 @@
 bin/
 dist/
 cache/
+smoke/
 .bridge/
 bridge-backups/
 *.exe
@@ -9,6 +10,7 @@ bridge-backups/
 *.pdb
 *.tmp
 *.zip
+*.tgz
 
 # Local rendered configs
 packages/antigravity-plugin/mcp_config.json

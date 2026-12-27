@@ -1,0 +1,66 @@
+{
+  "name": "dsh-agy-codex-bridge",
+  "version": "3.5.0",
+  "description": "Windows native tri-backend MCP bridge connecting DeepSeek Harness, OpenAI Codex, and Google Antigravity with shared daemon, native low-to-high efforts, single-round review gate, and automatic pairwise fallback.",
+  "icon": "./assets/icon-180.png",
+  "license": "MIT",
+  "author": "Maylee711",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Maylee711/agy-codex-bridge.git",
+    "directory": "packages/dsh-plugin"
+  },
+  "homepage": "https://github.com/Maylee711/agy-codex-bridge/tree/main/packages/dsh-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/Maylee711/agy-codex-bridge/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "codex",
+    "antigravity",
+    "mcp",
+    "bridge",
+    "multi-agent",
+    "workflow"
+  ],
+  "type": "module",
+  "main": "./lib/index.mjs",
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "assets/icon-180.png",
+    "bin",
+    "cordis.patch.yml",
+    "lib",
+    "scripts",
+    "skill",
+    "templates",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/schemastery": "^3.18.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32"
+      ]
+    }
+  }
+}

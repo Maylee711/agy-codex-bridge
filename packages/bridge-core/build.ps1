@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $srcDir = Join-Path $root "src"
-$binDir = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $root "bin" } else { $OutDir }
+$binDir = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $root "bin" } else { [System.IO.Path]::GetFullPath($OutDir) }
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
 $winDir = if ($env:WINDIR) { $env:WINDIR } else { "C:\Windows" }
@@ -16,14 +16,11 @@ if (-not (Test-Path $csc)) {
 }
 
 $outExe = Join-Path $binDir "agy-codex-bridge.exe"
-$oldExe = Join-Path $binDir "agy-codex-bridge.old.exe"
+$backupExe = Join-Path $binDir ("agy-codex-bridge.exe.bak." + [guid]::NewGuid().ToString("N"))
 $tmpExe = Join-Path $binDir ("candidate-" + [guid]::NewGuid().ToString("N") + ".exe")
 $sources = Get-ChildItem -Path $srcDir -Filter "*.cs" | Sort-Object Name | ForEach-Object { $_.FullName }
 
-# 清理上一次遗留的已退出备份文件；若当前 exe 正在被 MCP 宿主占用，使用 Windows 原地重命名实现不断连热更新
-Remove-Item -Force $oldExe -ErrorAction SilentlyContinue
-
-Write-Host "[Build] 正在编译 agy-codex-bridge.exe (v3.4.1) ..."
+Write-Host "[Build] 正在编译 agy-codex-bridge.exe (v3.5.0) ..."
 $flags = @(
     '/nologo',
     '/target:exe',
@@ -40,37 +37,46 @@ if ($LASTEXITCODE -ne 0) {
     throw "编译失败，退出码: $LASTEXITCODE"
 }
 
-$ver = (& $tmpExe version)
-if ($ver -notmatch '3\.4\.1') {
+$ver = (& $tmpExe version).Trim()
+if ($ver -notmatch '^3\.5\.0$') {
     Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
     throw "编译产物的版本号校验失败: $ver"
 }
 
-if (Test-Path $outExe) {
+# 替换策略：先 File.Replace，再唯一备份名重命名并支持失败显式回滚（严禁按进程名强杀或盲删旧文件）
+if (Test-Path -LiteralPath $outExe -PathType Leaf) {
     try {
         [System.IO.File]::Replace($tmpExe, $outExe, [NullString]::Value)
     } catch {
+        $movedOld = $false
+        $restoreErr = $null
         try {
-            Move-Item -Force -Path $outExe -Destination $oldExe -ErrorAction Stop
+            Move-Item -Force -Path $outExe -Destination $backupExe -ErrorAction Stop
+            $movedOld = $true
             Move-Item -Force -Path $tmpExe -Destination $outExe -ErrorAction Stop
+            Remove-Item -Force -LiteralPath $backupExe -ErrorAction SilentlyContinue
         } catch {
-            Get-Process -Name "agy-codex-bridge" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 300
-            if (Test-Path $outExe) { Remove-Item -Force $outExe -ErrorAction SilentlyContinue }
-            Move-Item -Force -Path $tmpExe -Destination $outExe -ErrorAction Stop
+            $primaryErr = $_.Exception.Message
+            if ($movedOld -and (Test-Path -LiteralPath $backupExe -PathType Leaf) -and -not (Test-Path -LiteralPath $outExe -PathType Leaf)) {
+                try {
+                    Move-Item -Force -Path $backupExe -Destination $outExe -ErrorAction Stop
+                } catch {
+                    $restoreErr = $_.Exception.Message
+                }
+            }
+            if (Test-Path -LiteralPath $tmpExe -PathType Leaf) { Remove-Item -Force -LiteralPath $tmpExe -ErrorAction SilentlyContinue }
+            if ($null -ne $restoreErr) {
+                throw "热替换失败 ($primaryErr)，且回滚原文件失败 ($restoreErr)。原二进制完整保留在: $backupExe，请手动移回 $outExe。"
+            }
+            throw "目标可执行文件正在被占用且无法热替换 ($primaryErr): $outExe（已自动恢复原二进制）。请先运行 `"$outExe`" stop-service 或关闭引用该路径的客户端后重试。"
         }
     }
 } else {
     Move-Item -Force -Path $tmpExe -Destination $outExe -ErrorAction Stop
 }
 
-# 移除旧版遗留桌面通知脚本并复制示例配置到输出目录
-$oldNotify = Join-Path $binDir "notify.ps1"
-if (Test-Path $oldNotify) {
-    Remove-Item -Force $oldNotify -ErrorAction SilentlyContinue
-}
 $settingsSrc = Join-Path $root "settings.example.json"
-if (Test-Path $settingsSrc) {
+if (Test-Path -LiteralPath $settingsSrc -PathType Leaf) {
     Copy-Item -Force $settingsSrc (Join-Path $binDir "settings.example.json")
 }
 

@@ -413,6 +413,7 @@ internal static partial class Bridge {
         Check(!string.IsNullOrWhiteSpace(expectedExe),"EXPECTED_BRIDGE_EXE_MISSING");
         string dshExe=BinaryLocator.ResolveDshBinary();
         Check(!string.IsNullOrEmpty(dshExe)&&File.Exists(dshExe),"TRUSTED_DSH_BINARY_UNAVAILABLE");
+        if(Production)Check(BinaryLocator.IsTrustedProductionDshPath(dshExe,true),"TRUSTED_DSH_BINARY_UNAVAILABLE");
         string asarYaml=Path.Combine(Path.GetDirectoryName(dshExe),@"resources\app.asar\dsh\node_modules\yaml");
         string yamlText=File.ReadAllText(patchFile,Utf);
         string js=
@@ -515,6 +516,7 @@ internal static partial class Bridge {
             "const parsedComplete=Boolean(stdRes.complete&&offRes.complete&&modelsComplete);"+
             "const overallSrc=(stdRes.complete&&offRes.complete)?'parsed':((stdRes.items.length>0||offRes.items.length>0)?'partial':'fallback');"+
             "console.log(JSON.stringify({parsed_complete:parsedComplete,efforts_source:overallSrc,parse_stats:{std_raw:stdRes.raw_blocks,std_failed:stdRes.failed_blocks,std_dups:stdRes.duplicate_ids,off_raw:offRes.raw_blocks,off_failed:offRes.failed_blocks,off_dups:offRes.duplicate_ids,models_raw:mRaw,models_failed:mFailed,models_dups:mDups},models}));";
+        if(Production)Check(BinaryLocator.IsTrustedProductionDshPath(exe,true),"TRUSTED_DSH_BINARY_UNAVAILABLE");
         string probeTemp=Path.Combine(BinaryLocator.CacheDir,"probe-"+ID());
         PrivateDirectory(probeTemp);
         try{
@@ -562,7 +564,7 @@ internal static partial class Bridge {
         return code!=""?(code+": "+msg):msg;
     }
     static string WriteDshOverlay(J j){
-        string provider=Settings.GetString("dsh_provider","deepseek-account").Trim();
+        string provider=BootSettingString("dsh_provider","deepseek-account");
         string model=j.S("model").Trim(),effort=j.S("effort").Trim().ToLowerInvariant();
         Check(Regex.IsMatch(provider,@"\A[a-zA-Z0-9._-]{1,64}\z")&&Regex.IsMatch(model,@"\A[a-zA-Z0-9._-]{1,128}\z")&&(effort==""||Regex.IsMatch(effort,@"\A[a-zA-Z0-9._-]{1,32}\z")),"INVALID_DSH_SELECTION");
         var yml=new StringBuilder();
@@ -631,7 +633,7 @@ internal static partial class Bridge {
                 "-c","mcp_servers.agy_codex_bridge.enabled_tools=[]",
                 // Keep the installed sandbox policy. Never elevate or relax it on failure.
                 "-c","approval_policy=\"never\"","-m",j.S("model"),"-c","model_reasoning_effort=\""+j.S("effort")+"\""});
-            if(Settings.GetBool("use_configured_windows_sandbox",false)){
+            if(BootSettingBool("use_configured_windows_sandbox",false)){
                 CheckCodexProfile(BinaryLocator.ResolveCodexBinary());
                 args.AddRange(new[]{"-c","windows.sandbox=\"elevated\""});
             }
@@ -642,16 +644,24 @@ internal static partial class Bridge {
         }
         return args;
     }
-    static Outcome RunBackend(J j,string dir,string prompt,Stopwatch watch){
+    internal static string EnsureBackendExecutableReady(string backend){
+        bool agy=backend=="agy",dsh=backend=="dsh";
+        string exe=agy?BinaryLocator.ResolveAgyBinary():dsh?BinaryLocator.ResolveDshBinary():BinaryLocator.ResolveCodexBinary();
+#if TESTBRIDGE
+        exe=BinaryLocator.IsTestBackendDisabled(backend)?null:Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"fixture.exe");
+#endif
+        if(string.IsNullOrEmpty(exe)||!File.Exists(exe))
+            throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: "+backend+" 可执行程序不可用");
+        if(dsh&&Production&&!BinaryLocator.IsTrustedProductionDshPath(exe,true))
+            throw new BridgeException("TRUSTED_DSH_BINARY_UNAVAILABLE","TRUSTED_DSH_BINARY_UNAVAILABLE: DeepSeek Harness 签名或 ASAR 完整性校验未通过");
+        return exe;
+    }
+    static Outcome RunBackend(J j,string dir,string prompt,Stopwatch watch,Action markLaunched=null){
         var sw=Stopwatch.StartNew();var r=new Outcome();
         string backend=j.S("backend");
         bool agy=backend=="agy",dsh=backend=="dsh",reuse=agy&&j.S("isolation")=="shared"&&Settings.GetBool("process_reuse",true);
         string key=string.Join("|",j.S("task_chain_id"),dir,j.S("mode"),j.S("model"),j.S("effort"));
-        string exe=agy?BinaryLocator.ResolveAgyBinary():dsh?BinaryLocator.ResolveDshBinary():BinaryLocator.ResolveCodexBinary();
-#if TESTBRIDGE
-        exe=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"fixture.exe");
-#endif
-        Check(!string.IsNullOrEmpty(exe)&&File.Exists(exe),"Backend executable unavailable");
+        string exe=EnsureBackendExecutableReady(backend);
         Managed proc=null;bool keep=false;string dshOverlay="",dshTemp="";
         try{
             if(dsh)dshOverlay=WriteDshOverlay(j);
@@ -679,6 +689,7 @@ internal static partial class Bridge {
                 proc.OwnerJobId=j.S("job_id");
                 proc.WorkspaceRoot=wsRoot;
             }
+            if(markLaunched!=null)markLaunched();
 #if TESTBRIDGE
             if(j.S("request_id").StartsWith("test-exit-unverified",StringComparison.OrdinalIgnoreCase))proc.SimulateUnverifiedExit=true;
 #endif

@@ -130,6 +130,7 @@ internal static partial class Bridge {
         return !j.GetBool("concurrent")&&(j.S("policy")=="smart"&&x.S("policy")=="smart"||j.S("isolation")!="isolated"||x.S("isolation")!="isolated");
     }
     static bool Ready(J j){
+        if(IsSettingsBootCorrupt())return false;
         if(j.GetBool("exit_unverified"))return false;
         if(j.S("mode")=="write"&&(RetiringWorkspaces.Keys.Any(r=>Overlap(r,j.S("root")))||Jobs.Any(x=>x.GetBool("exit_unverified")&&x.S("mode")=="write"&&Overlap(x.S("root"),j.S("root")))))return false;
         if(j.S("project_id")!=""&&(!Granted(j)||!CanDispatch(ProjectOf(j))))return false;
@@ -229,7 +230,10 @@ internal static partial class Bridge {
     static J Resume(J j,J args,bool approval){
         AssertWorkspaceExitVerified(j.S("mode")=="write"?j.S("root"):"",j);
         CheckFileControl(j,args);CheckProjectContinuation(j);
-        Check(approval||new[]{"interrupted","conflict","timed_out","failed"}.Contains(j.S("status")),"NOT_RESUMABLE");
+        // P1-R4-01 & P1-R5-01: Allow explicit manual resume for standalone historical jobs held strictly due to corrupt boot settings
+        // once settings are repaired and restarted, EXCEPT queued local_merge jobs (which must recover via bridge_artifacts retry_merge with 0 model calls).
+        bool bootHeldStandalone=j.S("status")=="held"&&j.GetBool("boot_corrupt_held")&&!j.GetBool("boot_corrupt_local_merge")&&!j.GetBool("local_merge")&&string.IsNullOrEmpty(j.S("project_id"))&&!IsSettingsBootCorrupt();
+        Check(approval||bootHeldStandalone||new[]{"interrupted","conflict","timed_out","failed"}.Contains(j.S("status")),"NOT_RESUMABLE");
         Check(!string.IsNullOrWhiteSpace(args.S("prompt")),"Provide explicit resume instructions after reviewing checkpoint.");
         Check(!Owners.Contains(j.S("job_id"))&&!j.GetBool("delivery_pending"),"JOB_BUSY");
         Check(!j.GetBool("has_unmerged")||j.GetBool("snapshot_ready"),"INCOMPLETE_SNAPSHOT: inspect the copy and submit a fresh task");
@@ -246,7 +250,7 @@ internal static partial class Bridge {
             if(File.Exists(original))File.Move(original,Path.Combine(previous,name));
         }
         j.Set("diff_complete",false).Set("changed_files_total",0).Set("local_merge",false).Set("choices",J.Obj()).Set("conflicts",J.Arr()).Set("repair_pending",false).Set("budget_merge",false).Set("review_seen",false).Set("approval_hash","").Set("pending_merge",false)
-            .Set("validation","").Set("repair_rounds",0).Set("tool_warning",false).Set("usage_incomplete",false).Set("cache_hit_rate","unavailable")
+            .Set("validation","").Set("repair_rounds",0).Set("tool_warning",false).Set("usage_incomplete",false).Set("cache_hit_rate","unavailable").Set("error_code","").Set("boot_corrupt_held",false)
             .Set("input_tokens",J.Null()).Set("cached_tokens",J.Null()).Set("output_tokens",J.Null());
         j.Set("resumes",j.GetInt("resumes")+1).Set("timed_out",false).Set("cancelled",false);
         if(!approval)j.Set("spent",0);
@@ -329,7 +333,7 @@ internal static partial class Bridge {
     }
     static void Run(J j){
         var watch=Stopwatch.StartNew();string id=j.S("job_id");
-        string end="failed",msg="Execution failed";Snapshot snap=null;
+        string end="failed",msg="Execution failed",errorCode="";Snapshot snap=null;
         try{
             CheckStop(j,watch);
             if(j.S("mode")=="write"){
@@ -341,6 +345,10 @@ internal static partial class Bridge {
             if(j.S("project_id")!="")BindProject(j);
             snap=Prepare(j,watch);
             if(j.GetBool("local_merge")||j.GetBool("repair_pending")){
+                lock(Gate){
+                    if(j.GetBool("boot_corrupt_held")||j.GetBool("boot_corrupt_local_merge"))
+                        j.Set("boot_corrupt_held",false).Set("boot_corrupt_local_merge",false);
+                }
                 Stage(j,"validating");end="completed";msg="Revalidated local result";
             }else{
             Stage(j,"running");
@@ -375,33 +383,55 @@ internal static partial class Bridge {
             else if(result.Ok){
                 Stage(j,"validating");
                 end="completed";msg="Completed";
-            }else {msg=Cut(Clean(result.Error),700);if(j.S("mode")=="write"&&result.Sent)end="interrupted";}
+            }else {msg=Cut(Clean(result.Error),700);errorCode=ExtractControlledErrorCode("BACKEND_FAILED",msg);if(j.S("mode")=="write"&&result.Sent)end="interrupted";}
             }
-        }catch(PausedWork){end="held";msg="Paused before model call";snap=null;}catch(QuotaException){end="budget_hold";msg="Budget exhausted before model call";snap=null;}catch(OperationCanceledException){end="cancelled";msg="Stopped";}
-        catch(TimeoutException){end="timed_out";msg="Execution deadline reached";}
-        catch(Exception e){msg=Clean(e.Message);if(j.S("mode")=="write"&&snap!=null)end="interrupted";}
+        }catch(PausedWork){end="held";msg="Paused before model call";snap=null;}
+        catch(QuotaException){end="budget_hold";msg="Budget exhausted before model call";errorCode="BUDGET_EXHAUSTED";snap=null;}
+        catch(OperationCanceledException){end="cancelled";msg="Stopped";}
+        catch(TimeoutException){end="timed_out";msg="Execution deadline reached";errorCode="EXECUTION_TIMEOUT";}
+        catch(BridgeException be){
+            errorCode=be.Code;msg=Clean(be.Message);
+            if(be.Code=="BACKEND_NOT_INSTALLED"||be.Code=="TRUSTED_DSH_BINARY_UNAVAILABLE"){
+                end="failed";
+                if(snap!=null){
+                    if(snap.Isolated&&j.GetInt("resumes")==0){
+                        CleanCopy(snap.Dir);
+                        lock(Gate){j.Set("has_unmerged",false).Set("has_copy",false).Set("copy","");}
+                    }
+                    snap=null;
+                }
+            }else if(j.S("mode")=="write"&&snap!=null)end="interrupted";
+        }
+        catch(Exception e){msg=Clean(e.Message);errorCode=ExtractControlledErrorCode("EXECUTION_FAILED",msg);if(j.S("mode")=="write"&&snap!=null)end="interrupted";}
         try{
             if(snap!=null&&!j.GetBool("exit_unverified")){
                 if(j.S("mode")=="write"){GuardedMutationWorkspaceRoot=j.S("root");GuardedMutationTargetJob=j;PreMutationExitGuard=false;}
                 try{Collect(j,snap,watch,ref end,ref msg);}
                 finally{ClearGuardedMutation();}
+                if(end!="completed"&&end!="cancelled"&&end!="held"&&end!="waiting_approval"&&errorCode=="")
+                    errorCode=ExtractControlledErrorCode("VALIDATION_FAILED",msg);
             }
         }catch(Exception e){
             if(e is PausedWork){end="held";j.Set("local_merge",!j.GetBool("repair_pending"));}
-            else if(e is QuotaException){end="budget_hold";j.Set("budget_merge",!j.GetBool("repair_pending"));}
+            else if(e is QuotaException){end="budget_hold";errorCode="BUDGET_EXHAUSTED";j.Set("budget_merge",!j.GetBool("repair_pending"));}
             else if(end!="cancelled"&&end!="timed_out")end=e is OperationCanceledException?"cancelled":e is TimeoutException?"timed_out":"conflict";
             msg=Clean(e.Message);
+            if(e is BridgeException)errorCode=((BridgeException)e).Code;
+            else if(e is TimeoutException)errorCode="EXECUTION_TIMEOUT";
+            else if(!(e is PausedWork)&&!(e is OperationCanceledException)&&!(e is QuotaException))errorCode=ExtractControlledErrorCode("DELIVERY_ERROR",msg);
             lock(Gate){
                 if(snap.Isolated)j.Set("has_unmerged",!j.GetBool("delivery_pending"));
-                else {end="interrupted";msg="SHARED_WORKSPACE_MAY_HAVE_CHANGED "+msg;}
+                else {end="interrupted";msg="SHARED_WORKSPACE_MAY_HAVE_CHANGED "+msg;if(errorCode=="")errorCode="SHARED_WORKSPACE_MAY_HAVE_CHANGED";}
             }
         }
         lock(Gate){
             if(j.GetBool("delivery_pending")&&!j.GetBool("recovery_required"))end="completed";
-            if(j.GetBool("exit_unverified")){Stopping.Remove(id);end="interrupted";msg="PROCESS_EXIT_UNVERIFIED";}
-            else if(Stopping.Remove(id)&&end!="completed"){end="cancelled";msg="Cancellation confirmed";}
+            if(j.GetBool("exit_unverified")){Stopping.Remove(id);end="interrupted";msg="PROCESS_EXIT_UNVERIFIED";errorCode="PROCESS_EXIT_UNVERIFIED";}
+            else if(Stopping.Remove(id)&&end!="completed"){end="cancelled";msg="Cancellation confirmed";errorCode="";}
             Merging.Remove(id);
             if(end!="completed")Retire(j.S("task_chain_id"));
+            if(end=="completed"||end=="cancelled"||end=="held")j.Set("error_code","");
+            else if(errorCode!="")j.Set("error_code",errorCode);
             j.Set("cancelled",end=="cancelled").Set("timed_out",end=="timed_out").Set("duration_seconds",Math.Round(watch.Elapsed.TotalSeconds,2)).Set("spent",j.GetInt("spent")+(int)watch.Elapsed.TotalSeconds);
             try{
                 Atomic(PathFor(j,"checkpoint.json"),Copy(j).Set("status",end).Set("message",msg).ToJson());

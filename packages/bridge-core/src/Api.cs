@@ -69,34 +69,201 @@ internal static partial class Bridge {
         }
         return arr;
     }
+    sealed class CatalogSnapshot{
+        public J Catalog;
+        public J HiddenCodex;
+        public string Stamp;
+        public DateTime FetchedUtc;
+        public long Gen;
+        public bool Abandoned;
+    }
     static readonly object CatalogLock=new object();
+    static readonly object CatalogPersistLock=new object();
     static J catalog;
     static J codexHiddenCatalog=J.Arr();
     static string catalogStamp="";
+    static long catalogGen;
+    static bool catalogDegraded;
     static DateTime fetched=DateTime.MinValue;
     static int hits,misses;
+    static long refreshGen;
+    static Task<CatalogSnapshot> inflightRefresh;
+    static string inflightStamp="";
+    static bool inflightForce;
+    static volatile bool catalogShuttingDown;
+    static int activeRefreshCount;
+    internal static bool IsCatalogShuttingDown(){return catalogShuttingDown;}
+    static void WaitCatalogShutdown(){
+        catalogShuttingDown=true;
+        var sw=Stopwatch.StartNew();
+        while(sw.ElapsedMilliseconds<9500){
+            lock(CatalogLock){if(activeRefreshCount<=0)return;}
+            Thread.Sleep(25);
+        }
+    }
+    static bool IsCatalogDegraded(J snap){
+        if(snap==null)return true;
+        string agySrc=snap.Has("agy")?snap["agy"].S("models_source"):"";
+        string dshSrc=snap.Has("dsh")?snap["dsh"].S("models_source"):"";
+        return agySrc=="error"||agySrc=="cache_stale"||dshSrc=="builtin_fallback"||dshSrc=="error"||dshSrc=="cache_stale";
+    }
     static J Catalog(bool refresh){
         J hiddenOut;
         return Catalog(refresh,out hiddenOut);
     }
-    static J Catalog(bool refresh,out J hiddenCodex){
+    static Task<CatalogSnapshot> StartOrJoinRefresh(bool forceRefresh,string expectedStamp){
+        Task<CatalogSnapshot> task;
         lock(CatalogLock){
-            string curStamp=ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp();
-            if(refresh||catalog==null||catalogStamp!=curStamp||(DateTime.UtcNow-fetched).TotalSeconds>Setting("catalog_ttl_seconds",600)){
-                misses++;
-                J nextHidden;
-                catalog=BinaryLocator.BuildDoctorReport(refresh,out nextHidden);
-                codexHiddenCatalog=nextHidden??J.Arr();
-                fetched=DateTime.UtcNow;catalogStamp=curStamp;
-                Sql("INSERT OR REPLACE INTO catalog VALUES('active',"+Q(Now())+","+Q(catalog.ToJson())+");");
-            }else hits++;
-            hiddenCodex=J.Parse(codexHiddenCatalog.ToJson());
-            return J.Parse(catalog.ToJson()).Set("memory_hits",hits).Set("memory_misses",misses);
+            if(catalogShuttingDown){
+                return Task.FromResult(new CatalogSnapshot{
+                    Catalog=catalog??J.Obj().Set("bridge_version",Version),
+                    HiddenCodex=codexHiddenCatalog??J.Arr(),
+                    Stamp=catalogStamp,
+                    FetchedUtc=fetched,
+                    Gen=catalogGen
+                });
+            }
+            if(inflightRefresh!=null&&!inflightRefresh.IsCompleted&&inflightStamp==expectedStamp&&(!forceRefresh||inflightForce))
+                return inflightRefresh;
+            long myGen=++refreshGen;
+            inflightStamp=expectedStamp;
+            inflightForce=forceRefresh;
+            activeRefreshCount++;
+            task=Task.Run(()=>{
+                try{
+                    Func<bool> isCurrent=()=>!catalogShuttingDown
+                        &&Interlocked.Read(ref refreshGen)==myGen
+                        &&string.Equals(expectedStamp,ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp()+"|"+ModelCatalog.CurrentAgyStamp(),StringComparison.Ordinal);
+                    J nextHidden;
+                    J nextCat=BinaryLocator.BuildDoctorReport(forceRefresh,out nextHidden,isCurrent);
+                    string postStamp=catalogShuttingDown?expectedStamp:(ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp()+"|"+ModelCatalog.CurrentAgyStamp());
+                    // P1-R3-05: If the environment/settings stamp changed mid-probe, ABANDON committing the mixed-time snapshot
+                    // so neither memory nor SQLite stores stale/mixed data under any stamp!
+                    bool stampChanged=!string.Equals(expectedStamp,postStamp,StringComparison.Ordinal);
+                    var snap=new CatalogSnapshot{
+                        Catalog=nextCat,
+                        HiddenCodex=nextHidden??J.Arr(),
+                        Stamp=postStamp,
+                        FetchedUtc=DateTime.UtcNow,
+                        Gen=myGen,
+                        Abandoned=stampChanged||catalogShuttingDown
+                    };
+                    bool committed=false;
+                    if(!snap.Abandoned){
+                        lock(CatalogLock){
+                            if(myGen==refreshGen&&!catalogShuttingDown){
+                                misses++;
+                                catalog=snap.Catalog;
+                                codexHiddenCatalog=snap.HiddenCodex;
+                                fetched=snap.FetchedUtc;
+                                catalogStamp=snap.Stamp;
+                                catalogGen=myGen;
+                                catalogDegraded=IsCatalogDegraded(snap.Catalog);
+                                committed=true;
+                            }
+                        }
+                    }
+                    if(committed){
+                        // P1-R3-05: Hold CatalogPersistLock -> Gate -> CatalogLock across BOTH the final generation check and
+                        // the single-row SQLite catalog commit so no newer refresh generation can be allocated between check and write.
+                        lock(CatalogPersistLock){
+                            string persistStamp=ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp()+"|"+ModelCatalog.CurrentAgyStamp();
+                            if(string.Equals(persistStamp,snap.Stamp,StringComparison.Ordinal)){
+                                string payloadJson=snap.Catalog.ToJson();
+                                string nowTs=Now();
+                                lock(Gate){
+                                    lock(CatalogLock){
+                                        bool stillLatest=(!catalogShuttingDown&&myGen==catalogGen&&myGen==refreshGen&&string.Equals(catalogStamp,snap.Stamp,StringComparison.Ordinal));
+                                        if(stillLatest&&db!=IntPtr.Zero){
+                                            try{Sql("INSERT OR REPLACE INTO catalog VALUES('active',"+Q(nowTs)+","+Q(payloadJson)+");");}catch{}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return snap;
+                }finally{
+                    lock(CatalogLock){
+                        if(myGen==refreshGen)inflightRefresh=null;
+                        activeRefreshCount--;
+                    }
+                }
+            });
+            inflightRefresh=task;
+        }
+        return task;
+    }
+    static J Catalog(bool refresh,out J hiddenCodex){
+        string curStamp=ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp()+"|"+ModelCatalog.CurrentAgyStamp();
+        int ttl=Setting("catalog_ttl_seconds",600);
+        Task<CatalogSnapshot> awaitTask=null;
+        lock(CatalogLock){
+            int effTtl=catalogDegraded?Math.Min(ttl,30):ttl;
+            bool hasFreshBase=(catalog!=null&&catalogStamp==curStamp);
+            bool expired=(DateTime.UtcNow-fetched).TotalSeconds>effTtl;
+            if(!refresh&&hasFreshBase&&!expired){
+                hits++;
+                hiddenCodex=J.Parse(codexHiddenCatalog.ToJson());
+                return J.Parse(catalog.ToJson()).Set("memory_hits",hits).Set("memory_misses",misses);
+            }
+            if(!refresh&&hasFreshBase&&expired&&!catalogShuttingDown){
+                // Stale-while-revalidate: return same-stamp snapshot immediately without blocking concurrent callers,
+                // while coalescing a single background refresh outside CatalogLock.
+                hits++;
+                J staleHidden=J.Parse(codexHiddenCatalog.ToJson());
+                J staleCopy=J.Parse(catalog.ToJson()).Set("memory_hits",hits).Set("memory_misses",misses);
+                StartOrJoinRefresh(false,curStamp);
+                hiddenCodex=staleHidden;
+                return staleCopy;
+            }
+            awaitTask=StartOrJoinRefresh(refresh,curStamp);
+        }
+        CatalogSnapshot completed=awaitTask.GetAwaiter().GetResult();
+        // P1-R3-05: If our refresh was abandoned due to mid-probe stamp change OR superseded by a newer refresh,
+        // converge onto the latest matching generation (up to 6 hops); never silently return an abandoned/superseded snapshot!
+        for(int hop=0;hop<6&&!catalogShuttingDown;hop++){
+            bool needRetry=completed.Abandoned;
+            Task<CatalogSnapshot> nextTask=null;
+            lock(CatalogLock){
+                if(!needRetry&&catalog!=null&&catalogGen>=completed.Gen&&catalogGen==refreshGen)break;
+                if(inflightRefresh!=null&&inflightRefresh!=awaitTask&&refreshGen>completed.Gen){
+                    nextTask=inflightRefresh;
+                }else if(needRetry){
+                    string latestStamp=ModelCatalog.CurrentDshStamp()+"|"+ModelCatalog.CurrentCodexStamp()+"|"+ModelCatalog.CurrentAgyStamp();
+                    nextTask=StartOrJoinRefresh(refresh,latestStamp);
+                }else break;
+            }
+            if(nextTask==null)break;
+            awaitTask=nextTask;
+            completed=awaitTask.GetAwaiter().GetResult();
+        }
+        if(completed.Abandoned&&!catalogShuttingDown){
+            lock(CatalogLock){
+                if(catalog==null||catalogGen<completed.Gen)
+                    throw new BridgeException("CATALOG_REFRESH_CONTENDED","CATALOG_REFRESH_CONTENDED: catalog environment changed continuously during refresh; retry bridge_models.");
+            }
+        }
+        lock(CatalogLock){
+            // P1-R3-05: Check superseded refreshGen BEFORE returning cached catalog so continuous contention never returns a stale generation.
+            if(!catalogShuttingDown&&catalogGen<refreshGen){
+                throw new BridgeException("CATALOG_REFRESH_CONTENDED","CATALOG_REFRESH_CONTENDED: superseded by continuous refreshes; retry bridge_models.");
+            }
+            if(catalog!=null&&catalogGen>=completed.Gen){
+                hiddenCodex=J.Parse((codexHiddenCatalog??J.Arr()).ToJson());
+                return J.Parse(catalog.ToJson()).Set("memory_hits",hits).Set("memory_misses",misses);
+            }
+            hiddenCodex=J.Parse((completed.HiddenCodex??J.Arr()).ToJson());
+            return J.Parse(completed.Catalog.ToJson()).Set("memory_hits",hits).Set("memory_misses",misses);
         }
     }
     static string FormatEffortList(J m){
         if(m==null||!m.Has("supported_efforts"))return "[]";
         return "["+string.Join(", ",m["supported_efforts"].AsArray().Select(e=>e.AsString()))+"]";
+    }
+    static string FormatAvailableBackends(J snap){
+        if(snap==null||!snap.Has("available_backends"))return "[]";
+        return "["+string.Join(", ",snap["available_backends"].AsArray().Select(e=>e.AsString()))+"]";
     }
     static J Agent(J a){
         string id=a.S("model").Trim().ToLowerInvariant(),effort=a.S("effort").Trim().ToLowerInvariant();
@@ -104,7 +271,8 @@ internal static partial class Bridge {
         int at=id.LastIndexOf('@');
         if(at>=0){Check(effort==""||id.Substring(at+1)==effort,"EFFORT_CONFLICT");effort=id.Substring(at+1);id=id.Substring(0,at);}
 #if TESTBRIDGE
-        if((id=="test-codex"||id=="test-agy"||id=="test-dsh")&&effort=="low")return J.Obj().Set("backend",id.Substring(5)).Set("model",id).Set("effort",effort);
+        if((id=="test-codex"||id=="test-agy"||id=="test-dsh")&&effort=="low"&&!BinaryLocator.IsTestBackendDisabled(id.Substring(5)))
+            return J.Obj().Set("backend",id.Substring(5)).Set("model",id).Set("effort",effort);
 #endif
         bool onlyCodex=id.StartsWith("codex:");
         bool onlyAgy=id.StartsWith("agy:");
@@ -114,8 +282,14 @@ internal static partial class Bridge {
         id=Regex.Replace(id,"^(codex|agy|dsh|deepseek):","");
         J hiddenCodex;
         J snap=Catalog(false,out hiddenCodex);
+        bool codexInstalled=snap.Has("codex")&&snap["codex"].GetBool("installed");
+        bool agyInstalled=snap.Has("agy")&&snap["agy"].GetBool("installed");
+        bool dshInstalled=snap.Has("dsh")&&snap["dsh"].GetBool("installed");
+        if(onlyCodex&&!codexInstalled)throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: codex 未安装，当前可用后端="+FormatAvailableBackends(snap));
+        if(onlyAgy&&!agyInstalled)throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: agy 未安装，当前可用后端="+FormatAvailableBackends(snap));
+        if(onlyDsh&&!dshInstalled)throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: dsh 未安装，当前可用后端="+FormatAvailableBackends(snap));
         var matches=new List<Func<J>>();
-        if(!onlyAgy&&!onlyDsh){
+        if(!onlyAgy&&!onlyDsh&&codexInstalled){
             J codex=snap["codex"];
             J m=codex["models"].AsArray().FirstOrDefault(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase));
             if(m==null&&hiddenCodex!=null)
@@ -129,7 +303,7 @@ internal static partial class Bridge {
                 });
             }
         }
-        if(!onlyCodex&&!onlyDsh){
+        if(!onlyCodex&&!onlyDsh&&agyInstalled){
             J agy=snap["agy"];
             foreach(J m in agy["model_families"].AsArray()){
                 string family=m.S("id");bool fixedTier=!m.GetBool("effort_configurable");
@@ -158,9 +332,9 @@ internal static partial class Bridge {
                 break;
             }
         }
-        if(!onlyCodex&&!onlyAgy){
+        if(!onlyCodex&&!onlyAgy&&dshInstalled){
             J dsh=snap["dsh"];
-            if(dsh!=null&&dsh.GetBool("installed")&&dsh["models"].AsArray().Any(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase))){
+            if(dsh!=null&&dsh["models"].AsArray().Any(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase))){
                 J m=dsh["models"].AsArray().First(x=>string.Equals(x.S("id"),id,StringComparison.OrdinalIgnoreCase));
                 matches.Add(delegate{
                     bool fixedDsh=!m.GetBool("effort_configurable",true);
@@ -171,7 +345,17 @@ internal static partial class Bridge {
                 });
             }
         }
-        if(matches.Count==0)throw new ArgumentException("UNKNOWN_MODEL");
+        if(matches.Count==0){
+            if(!explicitPrefix){
+                if(!codexInstalled&&(id.StartsWith("gpt-")||id.StartsWith("codex-")||id=="test-codex"))
+                    throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: codex 未安装，当前可用后端="+FormatAvailableBackends(snap));
+                if(!agyInstalled&&(id.StartsWith("gemini-")||id.StartsWith("claude-")||id.StartsWith("orchestrator")||id.StartsWith("test-agy")))
+                    throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: agy 未安装，当前可用后端="+FormatAvailableBackends(snap));
+                if(!dshInstalled&&(id.StartsWith("deepseek-")||id=="test-dsh"))
+                    throw new BridgeException("BACKEND_NOT_INSTALLED","BACKEND_NOT_INSTALLED: dsh 未安装，当前可用后端="+FormatAvailableBackends(snap));
+            }
+            throw new BridgeException("UNKNOWN_MODEL","UNKNOWN_MODEL");
+        }
         Check(explicitPrefix||matches.Count==1,"AMBIGUOUS_MODEL_BACKEND: specify codex:, agy:, or dsh: prefix");
         return matches[0]();
     }
@@ -260,6 +444,15 @@ internal static partial class Bridge {
     }
     static J Dispatch(string tool,J a){
         string action=a.S("action");
+        // P0-R3-02 / P1-R2-01: When startup settings.json was corrupt, block ALL model dispatch, approval resume/merge,
+        // and mutating artifact/project actions until repaired and daemon restarted, while keeping diagnostics/cancel/pause/revoke available.
+        if(IsSettingsBootCorrupt()&&(
+            tool=="bridge_submit"||tool=="bridge_start"||tool=="bridge_invoke"||tool=="bridge_resume"||
+            (tool=="bridge_approval"&&action=="approve")||
+            (tool=="bridge_artifacts"&&new[]{"resolve","propose","expand","undo","close_recovery","retry_merge","discard","keep_current"}.Contains(action))||
+            (tool=="bridge_project"&&new[]{"authorize","continue","replan","retry","claim"}.Contains(action)))){
+            throw new BridgeException("SETTINGS_BOOT_CORRUPT_RESTART_REQUIRED","SETTINGS_BOOT_CORRUPT_RESTART_REQUIRED: startup settings.json was invalid; fix settings.json and restart the bridge service so boot-time policies take effect.");
+        }
         if(tool=="bridge_project")return ProjectRpc(a);
         if(tool=="bridge_models"||tool=="bridge_list_models")return Catalog(a.GetBool("force_refresh"));
         if(tool=="bridge_submit"||tool=="bridge_start"||tool=="bridge_invoke")return Submit(a,tool);
@@ -271,7 +464,37 @@ internal static partial class Bridge {
             }
             return ReviewRecovery(a);
         }
-        if(tool=="bridge_artifacts"&&new[]{"undo","retry_merge","resolve","keep_current","discard","expand","propose"}.Contains(action)){
+        if(tool=="bridge_artifacts"&&action=="retry_merge"){
+            // P1-R5-01: Recover a boot-corrupt-held queued local_merge job via pure local merge (0 model calls, preserving choices & approval_hash).
+            try{
+                EnsureExitVerifiedForFileAction(a,true);
+                lock(Gate){
+                    var hj=Find(a);
+                    if(hj!=null&&a.S("job_id")!=""&&hj.S("status")=="held"&&hj.GetBool("boot_corrupt_local_merge")&&!IsSettingsBootCorrupt()){
+                        Check(!Active(hj)&&!Owners.Contains(hj.S("job_id"))&&!hj.GetBool("recovery_required")&&!File.Exists(PathFor(hj,"journal.json")),"JOB_BUSY_OR_RECOVERY_PENDING");
+                        Check(Same(Workspace(hj.S("workspace")),hj.S("workspace")),"WORKSPACE_CHANGED");
+                        CheckFileControl(hj,a);
+                        string savedApproval=hj.S("approval_hash");
+                        bool prevBootHeld=hj.GetBool("boot_corrupt_held");
+                        bool prevBootLm=hj.GetBool("boot_corrupt_local_merge");
+                        bool prevLocalMerge=hj.GetBool("local_merge");
+                        bool prevPendingMerge=hj.GetBool("pending_merge");
+                        int prevSpent=hj.GetInt("spent");
+                        try{
+                            hj.Set("boot_corrupt_held",false).Set("boot_corrupt_local_merge",false);
+                            return QueueMerge(hj,savedApproval);
+                        }catch{
+                            hj.Set("boot_corrupt_held",prevBootHeld).Set("boot_corrupt_local_merge",prevBootLm)
+                              .Set("local_merge",prevLocalMerge).Set("approval_hash",savedApproval)
+                              .Set("pending_merge",prevPendingMerge).Set("spent",prevSpent);
+                            throw;
+                        }
+                    }
+                }
+                return ManageFiles(a);
+            }finally{ClearGuardedMutation();}
+        }
+        if(tool=="bridge_artifacts"&&new[]{"undo","resolve","keep_current","discard","expand","propose"}.Contains(action)){
             try{EnsureExitVerifiedForFileAction(a,true);return ManageFiles(a);}
             finally{ClearGuardedMutation();}
         }
@@ -279,7 +502,25 @@ internal static partial class Bridge {
         if(tool=="bridge_system"&&action=="usage")return UsageReport(a);
         if(tool=="bridge_system"&&action=="prune")Prune();
         if(tool=="bridge_system"&&action=="diagnostics")return Diagnostics();
-        if(tool=="bridge_system"&&action=="verify_runtime"&&Settings.GetBool("use_configured_windows_sandbox",false))CheckCodexProfile(BinaryLocator.ResolveCodexBinary());
+        if(tool=="bridge_system"&&action=="verify_runtime"&&BootSettingBool("use_configured_windows_sandbox",false)){
+            string verifyCodex=BinaryLocator.ResolveCodexBinary();
+            if(!string.IsNullOrEmpty(verifyCodex))CheckCodexProfile(verifyCodex);
+        }
+        J preSyncStatus=null;
+        string preAgyBin=null,preCodexBin=null,preDshBin=null;
+        if(tool=="bridge_system"&&action!="events"&&action!="ack"){
+#if TESTBRIDGE
+            string fixBinSys=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"fixture.exe");
+            preAgyBin=BinaryLocator.IsTestBackendDisabled("agy")?null:fixBinSys;
+            preCodexBin=BinaryLocator.IsTestBackendDisabled("codex")?null:fixBinSys;
+            preDshBin=BinaryLocator.IsTestBackendDisabled("dsh")?null:fixBinSys;
+#else
+            preAgyBin=BinaryLocator.ResolveAgyBinary();
+            preCodexBin=BinaryLocator.ResolveCodexBinary();
+            preDshBin=BinaryLocator.ResolveDshBinary();
+#endif
+            preSyncStatus=BinaryLocator.InspectHostSyncStatus(preAgyBin,preCodexBin,preDshBin);
+        }
         if(new[]{"bridge_cancel","bridge_resume"}.Contains(tool)){
             string preChain="",preRoot="";
             lock(Gate){var t=Find(a);if(t!=null&&!Active(t)){preChain=t.S("task_chain_id");preRoot=t.S("root");}}
@@ -331,7 +572,18 @@ internal static partial class Bridge {
                         Sql("UPDATE events SET unread=0 WHERE "+(seq>0?"seq="+seq:"seq<="+a.GetInt("through_seq"))+Scope(a));
                         return J.Obj().Set("success",true);
                     }
-                    return J.Obj().Set("bridge_version",Version).Set("executable",Exe).Set("use_configured_windows_sandbox",Settings.GetBool("use_configured_windows_sandbox",false)).Set("max_auto_repair_rounds",SettingNonNegative("max_auto_repair_rounds",2)).Set("notifications_enabled",false).Set("pid",Process.GetCurrentProcess().Id).Set("home",Home).Set("database",Sql("PRAGMA quick_check").First()).Set("active",Jobs.Count(Active)).Set("jobs",Jobs.Count).Set("login_recovery",loginState).Set("projects",Projects.Count).Set("authorized_projects",Projects.Values.Count(x=>x.GetBool("authorized"))).Set("codex",BinaryLocator.ResolveCodexBinary()).Set("codex_home",BinaryLocator.ResolveCodexHome()).Set("agy",BinaryLocator.ResolveAgyBinary()).Set("dsh",BinaryLocator.ResolveDshBinary()).Set("dsh_home",BinaryLocator.ResolveDshHome()).Set("unread",Events("",0,10,true));
+                    var availSys=J.Arr();
+                    var unavailSys=J.Arr();
+                    if(!string.IsNullOrEmpty(preAgyBin))availSys.Add(J.Str("agy")); else unavailSys.Add(J.Str("agy"));
+                    if(!string.IsNullOrEmpty(preCodexBin))availSys.Add(J.Str("codex")); else unavailSys.Add(J.Str("codex"));
+                    if(!string.IsNullOrEmpty(preDshBin))availSys.Add(J.Str("dsh")); else unavailSys.Add(J.Str("dsh"));
+                    var activeBridgesSys=J.Arr();
+                    var availArr=availSys.AsArray();
+                    for(int bi=0;bi<availArr.Count;bi++)
+                        for(int bj=bi+1;bj<availArr.Count;bj++)
+                            activeBridgesSys.Add(J.Str(availArr[bi].AsString()+"<->"+availArr[bj].AsString()));
+                    J sdiag=SettingsDiagnostics();
+                    return J.Obj().Set("bridge_version",Version).Set("executable",Exe).Set("base_dir",BaseDir).Set("settings_hot_reload",true).Set("settings_status",sdiag.S("status")).Set("settings_boot_corrupt",sdiag.GetBool("boot_corrupt")).Set("restart_required",sdiag.GetBool("restart_required")).Set("settings_last_good_utc",sdiag.S("last_good_utc")).Set("settings_error",sdiag.S("error")).Set("hot_reload_keys",sdiag["hot_reload_keys"]).Set("selection_policy",BinaryLocator.BuildSelectionPolicy()).Set("use_configured_windows_sandbox",BootSettingBool("use_configured_windows_sandbox",false)).Set("max_auto_repair_rounds",SettingNonNegative("max_auto_repair_rounds",0)).Set("notifications_enabled",false).Set("available_backends",availSys).Set("unavailable_backends",unavailSys).Set("active_bridges",activeBridgesSys).Set("sync_status",preSyncStatus??J.Obj()).Set("pid",Process.GetCurrentProcess().Id).Set("home",Home).Set("database",Sql("PRAGMA quick_check").First()).Set("active",Jobs.Count(Active)).Set("jobs",Jobs.Count).Set("login_recovery",loginState).Set("projects",Projects.Count).Set("authorized_projects",Projects.Values.Count(x=>x.GetBool("authorized"))).Set("codex",preCodexBin).Set("codex_home",BinaryLocator.ResolveCodexHome()).Set("agy",preAgyBin).Set("dsh",preDshBin).Set("dsh_home",BinaryLocator.ResolveDshHome()).Set("unread",Events("",0,10,true));
                 case "shutdown":Check(!Jobs.Any(Active),"ACTIVE_TASKS");shutdown=true;return J.Obj().Set("success",true);
                 default:throw new InvalidOperationException("Unsupported tool");
             }

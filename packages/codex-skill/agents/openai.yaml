@@ -1,6 +1,6 @@
 interface:
-  display_name: "三端原生通用桥接 (v3.4.1)"
-  short_description: "Bridge v3.4.1 三端协作（Antigravity / Codex / DeepSeek Harness），原生思考强度精准对齐、单轮审核门禁与免打扰调度"
+  display_name: "三端原生通用桥接 (v3.5.0)"
+  short_description: "Bridge v3.5.0 三端协作（Antigravity / Codex / DeepSeek Harness），支持缺端自动两两互通、配置热重载、原生思考强度对齐与单轮审核门禁"
   icon_small: "./assets/logo.svg"
   icon_large: "./assets/logo.svg"
   brand_color: "#38BDF8"
